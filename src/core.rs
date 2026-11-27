@@ -1,0 +1,613 @@
+//! 平台无关的低分配转发核心。
+//!
+//! 行为基准：`WinIPBroadcast.c` v1.6；过滤条件、路由选择、TTL 防环与 UDP 校验和字节完全一致。
+//! 热路径目标：每包零堆分配、零 UDP 段拷贝、路由表只扫描一次、校验和只扫描载荷一次。
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::net::Ipv4Addr;
+
+/// IPv4 固定首部长度（与原实现一致，不解析 IP options）。
+pub const IP_HEADER_SIZE: usize = 20;
+pub const UDP_HEADER_SIZE: usize = 8;
+pub const UDP_CHECKSUM_POS: usize = 6;
+pub const BUFFER_SIZE: usize = 4096;
+pub const INITIAL_FORWARD_TABLE_SIZE: usize = 4096;
+pub const MIB_IPROUTE_TYPE_DIRECT: u32 = 3;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+pub const LOOPBACK: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
+pub const PROTO_UDP: u8 = 17;
+
+const IP_SRCADDR_POS: usize = 12;
+const IP_DSTADDR_POS: usize = 16;
+const IP_TTL_POS: usize = 8;
+
+#[derive(Debug)]
+pub enum Error {
+    /// Win32/Winsock 调用失败；`func` 与原 C 版打印的函数名一致。
+    Win32 { func: &'static str, code: u32 },
+    /// 路由表声明的条目数超过缓冲区容量，拒绝越界读取。
+    ForwardTableOverflow { entries: usize, capacity: usize },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Win32 { func, code } => write!(f, "{} failed with error code {}", func, code),
+            Error::ForwardTableOverflow { entries, capacity } => write!(
+                f,
+                "GetIpForwardTable returned {} entries but buffer holds {}",
+                entries, capacity
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn win32_error(func: &'static str, code: u32) -> Error {
+    Error::Win32 { func, code }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub next_hop: Ipv4Addr,
+}
+
+/// 路由源：刷新时复用内部存储，只通过借用切片暴露结果，避免每包分配 `Vec`。
+pub trait RouteSource {
+    fn refresh(&mut self) -> Result<()>;
+    /// 只含“全局广播直连路由”：目的/掩码为 255.255.255.255，类型为 DIRECT。
+    fn routes(&self) -> &[Route];
+}
+
+/// UDP 段被拆成校验和字段两侧的借用切片，发包端用分散/聚集 I/O 直接发送，无需拼接副本。
+#[derive(Clone, Copy, Debug)]
+pub struct PacketParts<'a> {
+    pub head: &'a [u8],
+    pub tail: &'a [u8],
+}
+
+impl<'a> PacketParts<'a> {
+    pub fn len(self) -> usize {
+        self.head.len() + 2 + self.tail.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// 发包端抽象。`prepare` 每包至多调用一次，用于淘汰失效套接字等预处理。
+pub trait PacketSink {
+    fn prepare(&mut self, _routes: &[Route]) {}
+
+    /// `checksum` 为已算好的小端序主机数值，写入线上时由实现调用 `to_le_bytes()`。
+    fn send(&mut self, src: Ipv4Addr, parts: PacketParts<'_>, checksum: u16) -> Result<()>;
+}
+
+/// 从接收缓冲区借用出的包视图，不复制任何数据。
+#[derive(Debug, Clone, Copy)]
+pub struct Packet<'a> {
+    pub ttl: u8,
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub udp: &'a [u8],
+}
+
+impl<'a> Packet<'a> {
+    /// 判定顺序与原实现一致：长度 >= 28、目的地址为 255.255.255.255。
+    pub fn parse(buffer: &'a [u8]) -> Result<Option<Self>> {
+        if buffer.len() < IP_HEADER_SIZE + UDP_HEADER_SIZE {
+            return Ok(None);
+        }
+        let dst = Ipv4Addr::from([
+            buffer[IP_DSTADDR_POS],
+            buffer[IP_DSTADDR_POS + 1],
+            buffer[IP_DSTADDR_POS + 2],
+            buffer[IP_DSTADDR_POS + 3],
+        ]);
+        if dst != BROADCAST {
+            return Ok(None);
+        }
+        let src = Ipv4Addr::from([
+            buffer[IP_SRCADDR_POS],
+            buffer[IP_SRCADDR_POS + 1],
+            buffer[IP_SRCADDR_POS + 2],
+            buffer[IP_SRCADDR_POS + 3],
+        ]);
+        Ok(Some(Self {
+            ttl: buffer[IP_TTL_POS],
+            src,
+            dst,
+            udp: &buffer[IP_HEADER_SIZE..],
+        }))
+    }
+
+    /// 切出校验和字段两侧；切点 6/8 均为偶数，保持 16 位字对齐。
+    pub fn parts(&self) -> PacketParts<'a> {
+        PacketParts {
+            head: &self.udp[..UDP_CHECKSUM_POS],
+            tail: &self.udp[UDP_CHECKSUM_POS + 2..],
+        }
+    }
+}
+
+/// Internet Checksum。按原实现的小端字读取技巧实现：网络序字节对按 little-endian u16
+/// 求和，最终补码也按 little-endian 写回，线上字节与标准 big-endian 校验和一致。
+#[derive(Clone, Copy, Debug)]
+struct Checksum(u32);
+
+impl Checksum {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn fold(&mut self) {
+        while self.0 >> 16 != 0 {
+            self.0 = (self.0 & 0xffff) + (self.0 >> 16);
+        }
+    }
+
+    fn add_word(&mut self, word: u16) {
+        self.0 += word as u32;
+        if self.0 > 0xffff {
+            self.fold();
+        }
+    }
+
+    fn add_bytes(&mut self, bytes: &[u8]) {
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        for [low, high] in pairs {
+            self.add_word(u16::from_le_bytes([*low, *high]));
+        }
+        if let [odd] = remainder {
+            self.0 += *odd as u32;
+        }
+    }
+
+    fn add_pseudo_header(&mut self, src: Ipv4Addr, dst: Ipv4Addr, udp_len: u16) {
+        let s = src.octets();
+        let d = dst.octets();
+        self.add_word(u16::from_le_bytes([s[0], s[1]]));
+        self.add_word(u16::from_le_bytes([s[2], s[3]]));
+        self.add_word(u16::from_le_bytes([d[0], d[1]]));
+        self.add_word(u16::from_le_bytes([d[2], d[3]]));
+        self.add_word((PROTO_UDP as u16).swap_bytes());
+        self.add_word(udp_len.swap_bytes());
+    }
+
+    fn finish(mut self) -> u16 {
+        self.fold();
+        !(self.0 as u16)
+    }
+}
+
+/// 校验和基值：校验和字段按 0 参与求和；同一包向 N 张网卡转发时只扫一次载荷。
+#[derive(Clone, Copy, Debug)]
+pub struct ChecksumBase {
+    sum: u32,
+    udp_len: u16,
+}
+
+impl ChecksumBase {
+    pub fn of_parts(parts: PacketParts<'_>) -> Self {
+        debug_assert_eq!(parts.head.len(), UDP_CHECKSUM_POS);
+        debug_assert!(parts.len() <= u16::MAX as usize);
+        let mut sum = Checksum::new();
+        sum.add_bytes(parts.head);
+        sum.add_word(0);
+        sum.add_bytes(parts.tail);
+        Self {
+            sum: sum.0,
+            udp_len: parts.len() as u16,
+        }
+    }
+
+    pub fn finish_with(&self, src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
+        let mut sum = Checksum(self.sum);
+        sum.add_pseudo_header(src, dst, self.udp_len);
+        sum.finish()
+    }
+}
+
+/// 直接计算完整 UDP 校验和；不分配，供外部与测试使用。
+pub fn compute_udp_checksum(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
+    assert!(segment.len() >= UDP_HEADER_SIZE);
+    let parts = PacketParts {
+        head: &segment[..UDP_CHECKSUM_POS],
+        tail: &segment[UDP_CHECKSUM_POS + 2..],
+    };
+    ChecksumBase::of_parts(parts).finish_with(src, dst)
+}
+
+/// 泛型转发器：路由源与发包器在编译期单态化，无虚调用、无锁、无原子操作。
+pub struct Relay<'a, R: RouteSource + ?Sized, S: PacketSink + ?Sized> {
+    routes: &'a mut R,
+    sink: &'a mut S,
+}
+
+impl<'a, R: RouteSource + ?Sized, S: PacketSink + ?Sized> Relay<'a, R, S> {
+    pub fn new(routes: &'a mut R, sink: &'a mut S) -> Self {
+        Self { routes, sink }
+    }
+
+    /// 处理一个原始包：过滤 -> 刷新路由 -> 防环 -> 逐网卡发送。
+    pub fn handle(&mut self, buffer: &[u8]) -> Result<()> {
+        let Some(packet) = Packet::parse(buffer)? else {
+            return Ok(());
+        };
+        debug_assert_eq!(packet.dst, BROADCAST);
+
+        self.routes.refresh()?;
+        let routes = self.routes.routes();
+
+        // 过滤外部广播包（源地址不在直连广播路由的下一跳中）。
+        if !routes.iter().any(|route| route.next_hop == packet.src) {
+            return Ok(());
+        }
+        // TTL <= 1 是原实现的防环机制。
+        if packet.ttl <= 1 {
+            return Ok(());
+        }
+
+        self.sink.prepare(routes);
+        let parts = packet.parts();
+        let base = ChecksumBase::of_parts(parts);
+
+        for route in routes
+            .iter()
+            .filter(|route| route.next_hop != LOOPBACK && route.next_hop != packet.src)
+        {
+            let checksum = base.finish_with(route.next_hop, BROADCAST);
+            self.sink.send(route.next_hop, parts, checksum)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Run,
+}
+
+/// 仅识别 ASCII 大小写且只检查第一个参数；不再接受 install/remove。
+pub fn parse_command(arg: &str) -> Option<Command> {
+    parse_command_bytes(arg.as_bytes())
+}
+
+/// 不经过 `to_string_lossy` 分配，直接检查 `OsStr` 的编码字节。
+pub fn parse_command_os(arg: &OsStr) -> Option<Command> {
+    parse_command_bytes(arg.as_encoded_bytes())
+}
+
+fn parse_command_bytes(bytes: &[u8]) -> Option<Command> {
+    if bytes.eq_ignore_ascii_case(b"run") {
+        Some(Command::Run)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRoutes {
+        routes: Vec<Route>,
+        refresh_calls: usize,
+        fail: bool,
+    }
+
+    impl MockRoutes {
+        fn new(routes: Vec<Route>) -> Self {
+            Self {
+                routes,
+                refresh_calls: 0,
+                fail: false,
+            }
+        }
+    }
+
+    impl RouteSource for MockRoutes {
+        fn refresh(&mut self) -> Result<()> {
+            self.refresh_calls += 1;
+            if self.fail {
+                Err(win32_error("GetIpForwardTable", 5))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn routes(&self) -> &[Route] {
+            &self.routes
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        sends: Vec<(Ipv4Addr, Vec<u8>)>,
+        prepare_calls: usize,
+        last_route_count: usize,
+        fail: bool,
+    }
+
+    impl PacketSink for RecordingSink {
+        fn prepare(&mut self, routes: &[Route]) {
+            self.prepare_calls += 1;
+            self.last_route_count = routes.len();
+        }
+
+        fn send(&mut self, src: Ipv4Addr, parts: PacketParts<'_>, checksum: u16) -> Result<()> {
+            if self.fail {
+                return Err(win32_error("WSASend", 10054));
+            }
+            let mut segment = Vec::with_capacity(parts.len());
+            segment.extend_from_slice(parts.head);
+            segment.extend_from_slice(&checksum.to_le_bytes());
+            segment.extend_from_slice(parts.tail);
+            self.sends.push((src, segment));
+            Ok(())
+        }
+    }
+
+    fn make_packet(src: Ipv4Addr, ttl: u8, udp: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; IP_HEADER_SIZE];
+        packet[IP_TTL_POS] = ttl;
+        packet[9] = PROTO_UDP;
+        packet[12..16].copy_from_slice(&src.octets());
+        packet[16..20].copy_from_slice(&BROADCAST.octets());
+        packet.extend_from_slice(udp);
+        packet
+    }
+
+    fn pseudo_random_udp(len: usize, seed: &mut u32) -> Vec<u8> {
+        let mut udp = Vec::with_capacity(len);
+        for _ in 0..len {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            udp.push((*seed >> 24) as u8);
+        }
+        udp
+    }
+
+    /// 照抄 C 版 `computeUdpChecksum` 的逐步算法，作为独立参照。
+    fn reference_checksum(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
+        let mut copy = segment.to_vec();
+        copy[UDP_CHECKSUM_POS] = 0;
+        copy[UDP_CHECKSUM_POS + 1] = 0;
+
+        let mut checksum: u32 = 0;
+        let mut length = copy.len();
+        let mut offset = 0;
+        while length > 1 {
+            let word = copy[offset] as u32 | ((copy[offset + 1] as u32) << 8);
+            checksum += word;
+            if checksum & 0x8000_0000 != 0 {
+                checksum = (checksum & 0xffff) + (checksum >> 16);
+            }
+            offset += 2;
+            length -= 2;
+        }
+        if length & 1 != 0 {
+            checksum += copy[offset] as u32;
+        }
+        let s = src.octets();
+        let d = dst.octets();
+        checksum += u16::from_le_bytes([s[0], s[1]]) as u32;
+        checksum += u16::from_le_bytes([s[2], s[3]]) as u32;
+        checksum += u16::from_le_bytes([d[0], d[1]]) as u32;
+        checksum += u16::from_le_bytes([d[2], d[3]]) as u32;
+        checksum += (PROTO_UDP as u16).swap_bytes() as u32;
+        checksum += (copy.len() as u16).swap_bytes() as u32;
+        while checksum >> 16 != 0 {
+            checksum = (checksum & 0xffff) + (checksum >> 16);
+        }
+        !(checksum as u16)
+    }
+
+    #[test]
+    fn parse_filters_short_and_non_broadcast() {
+        assert!(Packet::parse(&[0u8; 27]).unwrap().is_none());
+        let mut packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
+        packet[16] = 10;
+        assert!(Packet::parse(&packet).unwrap().is_none());
+        let mut packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
+        packet[16..20].copy_from_slice(&BROADCAST.octets());
+        let parsed = Packet::parse(&packet).unwrap().unwrap();
+        assert_eq!(parsed.ttl, 64);
+        assert_eq!(parsed.src, Ipv4Addr::new(192, 168, 1, 5));
+        assert_eq!(parsed.udp.len(), 8);
+    }
+
+    #[test]
+    fn packet_parts_are_borrowed_and_reconstruct_exactly() {
+        let mut seed = 7;
+        for len in [8usize, 9, 20, 21, 4096 - IP_HEADER_SIZE] {
+            let udp = pseudo_random_udp(len, &mut seed);
+            let packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &udp);
+            let parsed = Packet::parse(&packet).unwrap().unwrap();
+            let parts = parsed.parts();
+            let base = packet.as_ptr() as usize;
+            assert!(parts.head.as_ptr() as usize >= base);
+            assert!((parts.tail.as_ptr() as usize) <= base + packet.len());
+            assert_eq!(parts.len(), len);
+
+            let mut rebuilt = Vec::with_capacity(len);
+            rebuilt.extend_from_slice(parts.head);
+            rebuilt.extend_from_slice(&[0xAB, 0xCD]);
+            rebuilt.extend_from_slice(parts.tail);
+            rebuilt[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2].fill(0);
+            let mut expected = udp.clone();
+            expected[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2].fill(0);
+            assert_eq!(rebuilt, expected, "len={}", len);
+        }
+    }
+
+    #[test]
+    fn checksum_matches_original_for_even_and_odd_lengths() {
+        let src = Ipv4Addr::new(192, 168, 1, 5);
+        let mut seed = 0x1234_5678;
+        for len in [8usize, 9, 20, 21, 128, 129, 1024, 1025, 4076] {
+            let udp = pseudo_random_udp(len, &mut seed);
+            let expected = reference_checksum(&udp, src, BROADCAST);
+            assert_eq!(
+                compute_udp_checksum(&udp, src, BROADCAST),
+                expected,
+                "len={}",
+                len
+            );
+
+            let parts = PacketParts {
+                head: &udp[..UDP_CHECKSUM_POS],
+                tail: &udp[UDP_CHECKSUM_POS + 2..],
+            };
+            assert_eq!(
+                ChecksumBase::of_parts(parts).finish_with(src, BROADCAST),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn relay_filters_routes_and_keeps_order() {
+        let src = Ipv4Addr::new(192, 168, 1, 5);
+        let r1 = Ipv4Addr::new(10, 0, 0, 1);
+        let r2 = Ipv4Addr::new(10, 0, 0, 2);
+        let mut udp = pseudo_random_udp(16, &mut 42);
+        udp[UDP_CHECKSUM_POS] = 0xAB;
+        udp[UDP_CHECKSUM_POS + 1] = 0xCD;
+        let packet = make_packet(src, 64, &udp);
+        let mut routes = MockRoutes::new(vec![
+            Route { next_hop: src },
+            Route { next_hop: LOOPBACK },
+            Route { next_hop: r1 },
+            Route { next_hop: r2 },
+        ]);
+        let mut sink = RecordingSink::default();
+        Relay::new(&mut routes, &mut sink).handle(&packet).unwrap();
+
+        assert_eq!(routes.refresh_calls, 1);
+        assert_eq!(sink.prepare_calls, 1);
+        assert_eq!(sink.last_route_count, 4);
+        assert_eq!(sink.sends.len(), 2);
+        assert_eq!(sink.sends[0].0, r1);
+        assert_eq!(sink.sends[1].0, r2);
+        for (next_hop, bytes) in &sink.sends {
+            assert_eq!(
+                reference_checksum(&udp, *next_hop, BROADCAST).to_le_bytes(),
+                bytes[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
+            );
+            assert_eq!(bytes.len(), udp.len());
+            assert_eq!(&bytes[..UDP_CHECKSUM_POS], &udp[..UDP_CHECKSUM_POS]);
+            assert_eq!(&bytes[UDP_CHECKSUM_POS + 2..], &udp[UDP_CHECKSUM_POS + 2..]);
+        }
+    }
+
+    #[test]
+    fn relay_drops_external_source_low_ttl_and_loopback_only() {
+        let src = Ipv4Addr::new(192, 168, 1, 5);
+        let mut routes = MockRoutes::new(vec![
+            Route { next_hop: LOOPBACK },
+            Route { next_hop: src },
+            Route {
+                next_hop: Ipv4Addr::new(10, 0, 0, 1),
+            },
+        ]);
+        let mut sink = RecordingSink::default();
+        {
+            let mut relay = Relay::new(&mut routes, &mut sink);
+            relay
+                .handle(&make_packet(Ipv4Addr::new(8, 8, 8, 8), 64, &[0u8; 8]))
+                .unwrap();
+            relay.handle(&make_packet(src, 0, &[0u8; 8])).unwrap();
+            relay.handle(&make_packet(src, 1, &[0u8; 8])).unwrap();
+        }
+        assert!(sink.sends.is_empty());
+
+        Relay::new(&mut routes, &mut sink)
+            .handle(&make_packet(src, 64, &[0u8; 8]))
+            .unwrap();
+        assert_eq!(sink.sends.len(), 1);
+        assert_eq!(sink.sends[0].0, Ipv4Addr::new(10, 0, 0, 1));
+
+        let only_self = make_packet(src, 64, &[0u8; 8]);
+        let mut self_routes =
+            MockRoutes::new(vec![Route { next_hop: src }, Route { next_hop: LOOPBACK }]);
+        let mut other_sink = RecordingSink::default();
+        Relay::new(&mut self_routes, &mut other_sink)
+            .handle(&only_self)
+            .unwrap();
+        assert!(other_sink.sends.is_empty());
+    }
+
+    #[test]
+    fn ignored_packets_do_not_refresh_routes_or_touch_sink() {
+        let mut routes = MockRoutes::new(vec![Route {
+            next_hop: Ipv4Addr::new(10, 0, 0, 1),
+        }]);
+        let mut sink = RecordingSink::default();
+        let mut relay = Relay::new(&mut routes, &mut sink);
+
+        relay.handle(&[0u8; 27]).unwrap();
+        let mut non_broadcast = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
+        non_broadcast[19] = 1;
+        relay.handle(&non_broadcast).unwrap();
+
+        assert_eq!(routes.refresh_calls, 0);
+        assert_eq!(sink.prepare_calls, 0);
+        assert!(sink.sends.is_empty());
+    }
+
+    #[test]
+    fn relay_propagates_route_and_sink_errors() {
+        let packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
+        let target = Ipv4Addr::new(10, 0, 0, 1);
+        let source = Ipv4Addr::new(192, 168, 1, 5);
+        let mut routes =
+            MockRoutes::new(vec![Route { next_hop: source }, Route { next_hop: target }]);
+        routes.fail = true;
+        let mut sink = RecordingSink::default();
+        let error = Relay::new(&mut routes, &mut sink)
+            .handle(&packet)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Win32 {
+                func: "GetIpForwardTable",
+                code: 5
+            }
+        ));
+
+        let mut routes =
+            MockRoutes::new(vec![Route { next_hop: source }, Route { next_hop: target }]);
+        let mut sink = RecordingSink {
+            fail: true,
+            ..Default::default()
+        };
+        let error = Relay::new(&mut routes, &mut sink)
+            .handle(&packet)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Win32 {
+                func: "WSASend",
+                code: 10054
+            }
+        ));
+    }
+
+    #[test]
+    fn command_parsing_accepts_only_run_case_insensitively() {
+        assert_eq!(parse_command("RUN"), Some(Command::Run));
+        assert_eq!(parse_command("run"), Some(Command::Run));
+        assert_eq!(parse_command("install"), None);
+        assert_eq!(parse_command("remove"), None);
+        assert_eq!(parse_command(""), None);
+        assert_eq!(parse_command_os(OsStr::new("RuN")), Some(Command::Run));
+        assert_eq!(parse_command_os(OsStr::new("install")), None);
+    }
+}

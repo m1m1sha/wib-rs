@@ -4,14 +4,18 @@
     "DSTADDR",
     "FIONBIO",
     "htons",
+    "iphlpapi",
     "MIB_IPFORWARDROW",
     "MIB_IPFORWARDTABLE",
     "PSTR",
+    "serror",
     "setsockopt",
     "SOCKADDR",
     "SOCKADDR_IN",
     "SRCADDR",
+    "Winsock",
     "WSABUF",
-    "WSADATA"
+    "WSADATA",
+    "WSAEWOULDBLOCK"
   ]
 }

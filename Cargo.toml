@@ -1,26 +1,15 @@
-[workspace]
-
-[workspace.package]
+[package]
+name = "wip"
+version = "0.2.0"
 edition = "2021"
-license = "Apache-2.0"
+description = "Low-allocation console-only Rust rewrite of WinIPBroadcast 1.6 forwarding logic"
 authors = ["m1m1sha"]
 repository = "https://github.com/m1m1sha/wib-rs"
 
-[workspace.dependencies]
-windows = "0.59.0"
-once_cell = "1.19"
-
-[package]
-name = "wib-rs"
-version = "0.0.0"
-edition.workspace = true
-license.workspace = true
-
 [dependencies]
-windows = { workspace = true, features = [
-  "Win32_NetworkManagement_IpHelper",
-  "Win32_Networking_WinSock",
-  "Win32_System_Memory",
-  "Win32_System_IO",
-] }
-once_cell.workspace = true
+
+[profile.release]
+opt-level = 2
+lto = true
+panic = "abort"
+strip = true
