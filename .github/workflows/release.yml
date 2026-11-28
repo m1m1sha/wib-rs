@@ -50,7 +50,7 @@ jobs:
         id: cliff
         uses: orhun/git-cliff-action@v4
         with:
-          config: cliff.toml
+          config: .github/cliff.toml
           args: --verbose --latest --strip header
         env:
           OUTPUT: CHANGELOG.md
