@@ -2,9 +2,8 @@
 //! 仅依赖系统 DLL；热路径上的所有缓冲区与套接字均在初始化后复用。
 
 use crate::core::{
-    win32_error, Error, PacketParts, PacketSink, Result, Route, RouteSource, BROADCAST,
-    BUFFER_SIZE, ERROR_INSUFFICIENT_BUFFER, INITIAL_FORWARD_TABLE_SIZE, LOOPBACK,
-    MIB_IPROUTE_TYPE_DIRECT,
+    BROADCAST, BUFFER_SIZE, ERROR_INSUFFICIENT_BUFFER, Error, INITIAL_FORWARD_TABLE_SIZE, LOOPBACK,
+    MIB_IPROUTE_TYPE_DIRECT, PacketParts, PacketSink, Result, Route, RouteSource, win32_error,
 };
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -22,8 +21,9 @@ const SOCK_RAW: c_int = 3;
 const IPPROTO_UDP: c_int = 17;
 const IPPROTO_IP: c_int = 0;
 const SOL_SOCKET: c_int = 0xffff;
-const SO_BROADCAST: c_int = 6;
-const IP_TTL: c_int = 2;
+// Windows 值（非 Linux）：SO_BROADCAST=0x20（Linux 为 6）；IP_TTL=4（Linux 为 2，Windows 的 2 是 IP_HDRINCL）。
+const SO_BROADCAST: c_int = 0x20;
+const IP_TTL: c_int = 4;
 const FIONBIO: u32 = 0x8004_667e;
 const WSAEWOULDBLOCK: u32 = 10035;
 
@@ -87,7 +87,7 @@ struct MibIpForwardTable {
 }
 
 #[link(name = "ws2_32")]
-extern "system" {
+unsafe extern "system" {
     fn WSAStartup(version: u16, data: *mut WsaData) -> c_int;
     fn WSACleanup() -> c_int;
     fn WSASocketW(
@@ -142,12 +142,12 @@ extern "system" {
 }
 
 #[link(name = "iphlpapi")]
-extern "system" {
+unsafe extern "system" {
     fn GetIpForwardTable(table: *mut MibIpForwardTable, size: *mut u32, order: c_int) -> u32;
 }
 
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn FormatMessageW(
         flags: u32,
         source: *const c_void,
@@ -403,14 +403,14 @@ impl Socket {
 
     /// TTL=1 是原实现防止转发环回的关键机制。
     fn set_ttl_one(&self) -> Result<()> {
-        let ttl: u32 = 1;
+        let ttl: c_int = 1;
         if unsafe {
             setsockopt(
                 self.0,
                 IPPROTO_IP,
                 IP_TTL,
-                &ttl as *const u32 as *const c_char,
-                size_of::<u32>() as c_int,
+                &ttl as *const c_int as *const c_char,
+                size_of::<c_int>() as c_int,
             )
         } == SOCKET_ERROR
         {
@@ -488,9 +488,9 @@ impl ChannelFactory for Win32ChannelFactory {
     fn create(&self, src: Ipv4Addr) -> Result<Self::Socket> {
         let socket = Socket::new()?;
         socket.set_io_mode()?;
-        socket.bind(src)?;
         socket.set_broadcast()?;
         socket.set_ttl_one()?;
+        socket.bind(src)?;
         Ok(socket)
     }
 }

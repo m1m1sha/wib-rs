@@ -137,8 +137,15 @@ impl<'a> Packet<'a> {
     }
 }
 
-/// Internet Checksum。按原实现的小端字读取技巧实现：网络序字节对按 little-endian u16
-/// 求和，最终补码也按 little-endian 写回，线上字节与标准 big-endian 校验和一致。
+/// Internet Checksum，按 RFC 1071 实现：16 位字的反码和（端回进位）。
+///
+/// 实现要点（依据 RFC 1071 第 2 节）：反码加法满足交换律与结合律，
+/// 因此可先把连续字节按更宽的整型批量累加，最后统一折叠为 16 位反码和，
+/// 结果与逐 16 位相加完全等价，但循环次数减少、端回进位次数大幅降低。
+///
+/// 字节序：网络序的 16 位字在此按 little-endian 读入主机序参与求和，
+/// 最终写回时同样按 little-endian 输出，两者相互抵消，
+/// 线上字节即标准 big-endian 校验和（见 RFC 1071 第 2 节关于字节序的说明）。
 #[derive(Clone, Copy, Debug)]
 struct Checksum(u32);
 
@@ -147,10 +154,10 @@ impl Checksum {
         Self(0)
     }
 
+    /// 把累加器折叠到 16 位：反复将高于 16 位的部分加回低 16 位。
     fn fold(&mut self) {
-        while self.0 >> 16 != 0 {
-            self.0 = (self.0 & 0xffff) + (self.0 >> 16);
-        }
+        self.0 = (self.0 & 0xffff) + (self.0 >> 16);
+        self.0 = (self.0 & 0xffff) + (self.0 >> 16);
     }
 
     fn add_word(&mut self, word: u16) {
@@ -160,12 +167,32 @@ impl Checksum {
         }
     }
 
+    /// 批量累加任意字节串：先按 32 位并行求和，再处理 16 位与奇数字节尾部。
     fn add_bytes(&mut self, bytes: &[u8]) {
-        let (pairs, remainder) = bytes.as_chunks::<2>();
-        for [low, high] in pairs {
-            self.add_word(u16::from_le_bytes([*low, *high]));
+        let (quads, rest) = bytes.as_chunks::<4>();
+
+        // 32 位批量读取，但仍按两个 16 位字分别累加：
+        // RFC 1071 定义的是 16 位字的和，直接把 4 字节合并成 u32 会改变
+        // 进位传播方式，得到错误结果。这里一次读 4 字节只为减少边界检查。
+        // u64 累加器保证最大缓冲（4096 字节 = 1024 个 quad）下不会溢出。
+        let mut wide: u64 = 0;
+        for [b0, b1, b2, b3] in quads {
+            wide += u16::from_le_bytes([*b0, *b1]) as u64;
+            wide += u16::from_le_bytes([*b2, *b3]) as u64;
         }
-        if let [odd] = remainder {
+        if wide != 0 {
+            self.0 += (wide & 0xffff) as u32;
+            self.0 += ((wide >> 16) & 0xffff) as u32;
+            self.0 += (wide >> 32) as u32;
+            self.fold();
+        }
+
+        // 剩余 0~3 字节：先 16 位，再可能的单个奇数字节。
+        let (pairs, tail) = rest.as_chunks::<2>();
+        for [low, high] in pairs {
+            self.0 += u16::from_le_bytes([*low, *high]) as u32;
+        }
+        if let [odd] = tail {
             self.0 += *odd as u32;
         }
     }
@@ -246,10 +273,12 @@ impl<'a, R: RouteSource + ?Sized, S: PacketSink + ?Sized> Relay<'a, R, S> {
         self.routes.refresh()?;
         let routes = self.routes.routes();
 
-        // 过滤外部广播包（源地址不在直连广播路由的下一跳中）。
-        if !routes.iter().any(|route| route.next_hop == packet.src) {
-            return Ok(());
-        }
+        // 与原 C 版保持一致：此处**不做**源地址过滤。
+        // 原实现只在逐网卡发送时跳过 loopback 与源地址本身，
+        // 若在此额外要求"源地址必须是某条路由的下一跳"，会错误丢弃合法广播包
+        // （实测：从 vEthernet 发出的全局广播，回环到 127.0.0.1 时源地址会被
+        //  改写为首选路由的网关地址，该地址并不出现在广播路由的下一跳中）。
+        //
         // TTL <= 1 是原实现的防环机制。
         if packet.ttl <= 1 {
             return Ok(());
@@ -374,39 +403,42 @@ mod tests {
         udp
     }
 
-    /// 照抄 C 版 `computeUdpChecksum` 的逐步算法，作为独立参照。
-    fn reference_checksum(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
-        let mut copy = segment.to_vec();
-        copy[UDP_CHECKSUM_POS] = 0;
-        copy[UDP_CHECKSUM_POS + 1] = 0;
+    /// RFC 1071 参照实现：独立于生产代码的朴素写法，仅用于等价性交叉验证。
+    ///
+    /// 结构上与生产实现刻意不同：使用 `chunks` 迭代器逐 16 位字累加到 u64，
+    /// 循环内不做端回进位，末尾一次性折叠。生产实现则按 4 字节批量读取。
+    /// 两者若结果一致，说明批量优化未改变 RFC 语义。
+    fn rfc1071_reference(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
+        let mut sum: u64 = 0;
 
-        let mut checksum: u32 = 0;
-        let mut length = copy.len();
-        let mut offset = 0;
-        while length > 1 {
-            let word = copy[offset] as u32 | ((copy[offset + 1] as u32) << 8);
-            checksum += word;
-            if checksum & 0x8000_0000 != 0 {
-                checksum = (checksum & 0xffff) + (checksum >> 16);
-            }
-            offset += 2;
-            length -= 2;
-        }
-        if length & 1 != 0 {
-            checksum += copy[offset] as u32;
-        }
+        // 伪首部：源地址 2 字 + 目的地址 2 字 + 协议号 + UDP 长度
         let s = src.octets();
         let d = dst.octets();
-        checksum += u16::from_le_bytes([s[0], s[1]]) as u32;
-        checksum += u16::from_le_bytes([s[2], s[3]]) as u32;
-        checksum += u16::from_le_bytes([d[0], d[1]]) as u32;
-        checksum += u16::from_le_bytes([d[2], d[3]]) as u32;
-        checksum += (PROTO_UDP as u16).swap_bytes() as u32;
-        checksum += (copy.len() as u16).swap_bytes() as u32;
-        while checksum >> 16 != 0 {
-            checksum = (checksum & 0xffff) + (checksum >> 16);
+        for word in [
+            u16::from_le_bytes([s[0], s[1]]),
+            u16::from_le_bytes([s[2], s[3]]),
+            u16::from_le_bytes([d[0], d[1]]),
+            u16::from_le_bytes([d[2], d[3]]),
+            (PROTO_UDP as u16).swap_bytes(),
+            (segment.len() as u16).swap_bytes(),
+        ] {
+            sum += word as u64;
         }
-        !(checksum as u16)
+
+        // 数据段：校验和字段按 0 参与求和
+        for (index, chunk) in segment.chunks(2).enumerate() {
+            if index * 2 == UDP_CHECKSUM_POS {
+                continue;
+            }
+            let low = chunk[0] as u64;
+            let high = chunk.get(1).copied().unwrap_or(0) as u64;
+            sum += low | (high << 8);
+        }
+
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
     }
 
     #[test]
@@ -453,7 +485,7 @@ mod tests {
         let mut seed = 0x1234_5678;
         for len in [8usize, 9, 20, 21, 128, 129, 1024, 1025, 4076] {
             let udp = pseudo_random_udp(len, &mut seed);
-            let expected = reference_checksum(&udp, src, BROADCAST);
+            let expected = rfc1071_reference(&udp, src, BROADCAST);
             assert_eq!(
                 compute_udp_checksum(&udp, src, BROADCAST),
                 expected,
@@ -498,7 +530,7 @@ mod tests {
         assert_eq!(sink.sends[1].0, r2);
         for (next_hop, bytes) in &sink.sends {
             assert_eq!(
-                reference_checksum(&udp, *next_hop, BROADCAST).to_le_bytes(),
+                rfc1071_reference(&udp, *next_hop, BROADCAST).to_le_bytes(),
                 bytes[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
             );
             assert_eq!(bytes.len(), udp.len());
@@ -507,27 +539,42 @@ mod tests {
         }
     }
 
+    /// 与原 C 版语义一致：不按源地址过滤；仅丢弃 TTL<=1，
+    /// 并在逐网卡发送时跳过 loopback 与源地址本身。
     #[test]
-    fn relay_drops_external_source_low_ttl_and_loopback_only() {
+    fn relay_drops_only_low_ttl_and_skips_loopback_and_source() {
         let src = Ipv4Addr::new(192, 168, 1, 5);
+        let other = Ipv4Addr::new(10, 0, 0, 1);
         let mut routes = MockRoutes::new(vec![
             Route { next_hop: LOOPBACK },
             Route { next_hop: src },
-            Route {
-                next_hop: Ipv4Addr::new(10, 0, 0, 1),
-            },
+            Route { next_hop: other },
         ]);
         let mut sink = RecordingSink::default();
         {
             let mut relay = Relay::new(&mut routes, &mut sink);
-            relay
-                .handle(&make_packet(Ipv4Addr::new(8, 8, 8, 8), 64, &[0u8; 8]))
-                .unwrap();
+            // TTL 0 与 1 丢弃
             relay.handle(&make_packet(src, 0, &[0u8; 8])).unwrap();
             relay.handle(&make_packet(src, 1, &[0u8; 8])).unwrap();
         }
-        assert!(sink.sends.is_empty());
+        assert!(sink.sends.is_empty(), "TTL<=1 应被丢弃");
 
+        // 外部源地址的包**应当**被转发（C 版无源地址过滤）
+        sink.sends.clear();
+        Relay::new(&mut routes, &mut sink)
+            .handle(&make_packet(Ipv4Addr::new(8, 8, 8, 8), 64, &[0u8; 8]))
+            .unwrap();
+        // loopback 被跳过；src 与 other 都会被发送
+        // （只跳过"与当前包源地址相同"的下一跳，此处包源是 8.8.8.8）
+        assert_eq!(
+            sink.sends.len(),
+            2,
+            "外部源应转发到所有非 loopback 直连路由"
+        );
+        assert!(sink.sends.iter().all(|(nh, _)| *nh != LOOPBACK));
+
+        // 包源为 src 时，src 自身那条路由被跳过，只剩 other
+        sink.sends.clear();
         Relay::new(&mut routes, &mut sink)
             .handle(&make_packet(src, 64, &[0u8; 8]))
             .unwrap();

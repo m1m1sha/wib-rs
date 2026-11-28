@@ -1,10 +1,10 @@
 //! 核心转发路径的端到端测试：正常流程、边界条件、错误处理与校验和等价性。
 
 use std::net::Ipv4Addr;
-use wip::core::{
-    compute_udp_checksum, parse_command, parse_command_os, Command, Error, Packet, PacketParts,
-    PacketSink, Relay, Result, Route, RouteSource, BROADCAST, IP_HEADER_SIZE, LOOPBACK, PROTO_UDP,
-    UDP_CHECKSUM_POS,
+use wib::core::{
+    BROADCAST, Command, Error, IP_HEADER_SIZE, LOOPBACK, PROTO_UDP, Packet, PacketParts,
+    PacketSink, Relay, Result, Route, RouteSource, UDP_CHECKSUM_POS, compute_udp_checksum,
+    parse_command, parse_command_os,
 };
 
 struct Routes {
@@ -89,24 +89,13 @@ fn rand_segment(len: usize, seed: &mut u32) -> Vec<u8> {
     bytes
 }
 
-/// 独立参照：逐字复刻 C 版 computeUdpChecksum。
-fn c_checksum(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
-    let mut buf = segment.to_vec();
-    buf[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2].fill(0);
-    let mut sum: u32 = 0;
-    let mut len = buf.len();
-    let mut offset = 0;
-    while len > 1 {
-        sum += buf[offset] as u32 | ((buf[offset + 1] as u32) << 8);
-        if sum & 0x8000_0000 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        offset += 2;
-        len -= 2;
-    }
-    if len & 1 != 0 {
-        sum += buf[offset] as u32;
-    }
+/// RFC 1071 参照实现：朴素逐 16 位字求和，结构上独立于生产代码。
+///
+/// 生产实现按 4 字节批量累加以减少循环次数，此处刻意保持最直白的形式，
+/// 用于验证批量化未改变反码和语义。
+fn rfc1071_reference(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
+    let mut sum: u64 = 0;
+
     let s = src.octets();
     let d = dst.octets();
     for word in [
@@ -115,10 +104,21 @@ fn c_checksum(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> u16 {
         u16::from_le_bytes([d[0], d[1]]),
         u16::from_le_bytes([d[2], d[3]]),
         (PROTO_UDP as u16).swap_bytes(),
-        (buf.len() as u16).swap_bytes(),
+        (segment.len() as u16).swap_bytes(),
     ] {
-        sum += word as u32;
+        sum += word as u64;
     }
+
+    // 数据段：校验和字段按 0 参与
+    for (index, chunk) in segment.chunks(2).enumerate() {
+        if index * 2 == UDP_CHECKSUM_POS {
+            continue;
+        }
+        let low = chunk[0] as u64;
+        let high = chunk.get(1).copied().unwrap_or(0) as u64;
+        sum += low | (high << 8);
+    }
+
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -154,7 +154,7 @@ fn normal_flow_relays_to_every_eligible_route_in_order() {
     for (next_hop, bytes) in &sink.sent {
         assert_eq!(bytes.len(), udp.len());
         assert_eq!(
-            c_checksum(&udp, *next_hop, BROADCAST).to_le_bytes(),
+            rfc1071_reference(&udp, *next_hop, BROADCAST).to_le_bytes(),
             bytes[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
         );
         assert_eq!(&bytes[..UDP_CHECKSUM_POS], &udp[..UDP_CHECKSUM_POS]);
@@ -186,9 +186,14 @@ fn boundary_packets_are_ignored_before_touching_routes() {
         relay.handle(&packet(src, 1, &[0u8; 8])).unwrap();
     }
 
+    // 与原 C 版一致：不做源地址过滤。
+    // 27/4097 字节与非广播目的的包在解析阶段即丢弃，不触发刷新；
+    // 外部源 8.8.8.8 与 TTL=0/1 的包会刷新路由（TTL 判定在刷新之后），共 3 次。
     assert_eq!(routes.refresh_calls, 3);
-    assert_eq!(sink.prepare_calls, 0);
-    assert!(sink.sent.is_empty());
+    // 外部源 8.8.8.8 的包按 C 版语义会被转发到唯一非 loopback 路由（10.0.0.1）；
+    // TTL=0/1 的两个包被丢弃，其余在解析阶段即被忽略。
+    assert_eq!(sink.sent.len(), 1);
+    assert_eq!(sink.sent[0].0, Ipv4Addr::new(10, 0, 0, 1));
 }
 
 #[test]
@@ -199,7 +204,7 @@ fn odd_length_and_full_buffer_checksums_match_c_implementation() {
         let udp = rand_segment(len, &mut seed);
         assert_eq!(
             compute_udp_checksum(&udp, src, BROADCAST),
-            c_checksum(&udp, src, BROADCAST)
+            rfc1071_reference(&udp, src, BROADCAST)
         );
 
         let target = Ipv4Addr::new(10, 1, 1, 1);
@@ -211,7 +216,7 @@ fn odd_length_and_full_buffer_checksums_match_c_implementation() {
         assert_eq!(sink.sent.len(), 1, "len={}", len);
         assert_eq!(sink.sent[0].1.len(), len);
         assert_eq!(
-            c_checksum(&udp, target, BROADCAST).to_le_bytes(),
+            rfc1071_reference(&udp, target, BROADCAST).to_le_bytes(),
             sink.sent[0].1[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
         );
         assert_eq!(raw.len(), IP_HEADER_SIZE + len);

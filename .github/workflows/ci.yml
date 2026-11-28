@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # 代码审核：格式、Clippy 静态检查、依赖安全审计
+  audit:
+    name: 代码审核 (fmt / clippy / audit)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo 与构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查格式
+        run: cargo fmt --all --check
+
+      - name: Clippy 静态检查（警告即失败）
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: 安全审计
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # 自动编译：测试通过后产出可执行文件
+  build:
+    name: 编译与测试
+    runs-on: windows-latest
+    needs: audit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 与构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 运行测试
+        run: cargo test --all-targets --verbose
+
+      - name: 发布构建
+        run: cargo build --release --locked --verbose
+
+      - name: 校验产物（无参数应打印 usage 并以 1 退出）
+        shell: pwsh
+        run: |
+          & "./target/release/wib.exe"
+          if ($LASTEXITCODE -ne 1) {
+            throw "预期无参数时退出码为 1，实际为 $LASTEXITCODE"
+          }
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: wib-windows-x86_64
+          path: target/release/wib.exe
+          if-no-files-found: error
+          retention-days: 14

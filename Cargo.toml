@@ -1,15 +1,16 @@
 [package]
-name = "wip"
+name = "wib"
 version = "0.2.0"
-edition = "2021"
-description = "Low-allocation console-only Rust rewrite of WinIPBroadcast 1.6 forwarding logic"
+edition = "2024"
+description = "Windows IPv4 global-broadcast forwarder: console-only Rust rewrite of WinIPBroadcast 1.6 with zero-allocation hot path"
 authors = ["m1m1sha"]
 repository = "https://github.com/m1m1sha/wib-rs"
 
 [dependencies]
 
 [profile.release]
-opt-level = 2
+opt-level = "s"
 lto = true
+codegen-units = 1
 panic = "abort"
 strip = true

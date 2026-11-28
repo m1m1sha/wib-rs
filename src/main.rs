@@ -1,11 +1,11 @@
 //! WinIPBroadcast 入口：仅控制台运行模式。
 //! 包过滤、路由选择、TTL 防环与 UDP 校验和字节与 C 版 1.6 一致。
 
-use wip::{core, win32};
-
 fn main() {
     #[cfg(windows)]
     {
+        use wib::{core, win32};
+
         let mut args = std::env::args_os().skip(1);
         let Some(arg) = args.next() else {
             win32::usage();
@@ -22,7 +22,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        eprintln!("wip requires Windows.");
+        eprintln!("wib requires Windows.");
         std::process::exit(1);
     }
 }

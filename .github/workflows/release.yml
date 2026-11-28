@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（例如 v0.3.0），必须已存在"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: windows-latest
+    steps:
+      - name: 解析发布版本
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "无法确定发布 tag" }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ASSET=wib-$tag-windows-x86_64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PRERELEASE=$($tag.Contains('-'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "发布版本：$tag"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ env.TAG }}
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 与构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 运行测试
+        run: cargo test --all-targets
+
+      - name: 发布构建
+        run: cargo build --release --locked
+
+      - name: 生成版本变更记录
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --verbose --latest --strip header
+        env:
+          OUTPUT: CHANGELOG.md
+
+      - name: 打包发布资产
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/wib.exe dist/wib.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item ANALYSIS.md dist/ANALYSIS.md
+          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md dist/CHANGELOG.md }
+          Compress-Archive -Path dist/* -DestinationPath $env:ASSET -Force
+          $hash = (Get-FileHash $env:ASSET -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:ASSET" | Out-File -Encoding ascii "$env:ASSET.sha256"
+          Write-Output "已生成 $env:ASSET（sha256=$hash）"
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          body: ${{ steps.cliff.outputs.content }}
+          files: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          draft: false
+          prerelease: ${{ env.PRERELEASE == 'True' }}
+          fail_on_unmatched_files: true
