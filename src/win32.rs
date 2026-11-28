@@ -1,5 +1,5 @@
-//! Win32/Winsock 适配层：无全局可变状态、无锁/无原子操作。
-//! 仅依赖系统 DLL；热路径上的所有缓冲区与套接字均在初始化后复用。
+//! Win32/Winsock 适配层：仅依赖系统 DLL；热路径上的所有缓冲区与套接字均在初始化后复用。
+//! 唯一的跨线程状态是一个原子脏标记（`NotifyRouteChange2` 路由变更回调置位），热路径上只做一次 `swap`。
 
 use crate::core::{
     BROADCAST, BUFFER_SIZE, ERROR_INSUFFICIENT_BUFFER, Error, INITIAL_FORWARD_TABLE_SIZE, LOOPBACK,
@@ -9,7 +9,9 @@ use std::ffi::{c_char, c_int, c_void};
 use std::mem::{offset_of, size_of};
 use std::net::Ipv4Addr;
 use std::ptr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 type SocketHandle = usize;
 
@@ -26,10 +28,12 @@ const SO_BROADCAST: c_int = 0x20;
 const IP_TTL: c_int = 4;
 const FIONBIO: u32 = 0x8004_667e;
 const WSAEWOULDBLOCK: u32 = 10035;
+const WSAEMSGSIZE: u32 = 10040;
 
 /// 路由表 API 连续返回“缓冲区不足但尺寸未增长”时的有界重试参数。
 const MAX_STAGNANT_RETRIES: u8 = 3;
 const STAGNANT_BACKOFF: Duration = Duration::from_millis(1);
+const SNAPSHOT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
 const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
@@ -141,9 +145,22 @@ unsafe extern "system" {
     fn closesocket(socket: SocketHandle) -> c_int;
 }
 
+/// `IPFORWARD_CHANGE_CALLBACK`：系统线程回调，只置脏标记。
+type IpForwardChangeCallback = unsafe extern "system" fn(*const c_void, *const c_void, i32);
+
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     fn GetIpForwardTable(table: *mut MibIpForwardTable, size: *mut u32, order: c_int) -> u32;
+    /// Vista+：注册 IPv4 路由变更通知。返回 0 表示成功。
+    fn NotifyRouteChange2(
+        family: u16,
+        callback: IpForwardChangeCallback,
+        caller_context: *const c_void,
+        initial_notification: u8,
+        notification_handle: *mut *mut c_void,
+    ) -> u32;
+    /// Vista+：注销变更通知，必须在回调仍可能触发时调用以避免悬垂。
+    fn CancelMibChangeNotify2(notification_handle: *mut c_void) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -194,6 +211,7 @@ pub struct ForwardTable<A = Win32ForwardTableApi> {
     staged: Vec<Route>,
     api: A,
     has_snapshot: bool,
+    stale: bool,
     warning: Option<Error>,
 }
 
@@ -220,6 +238,7 @@ impl<A: ForwardTableApi> ForwardTable<A> {
             staged: Vec::with_capacity(16),
             api,
             has_snapshot: false,
+            stale: false,
             warning: None,
         }
     }
@@ -240,6 +259,7 @@ impl<A: ForwardTableApi> ForwardTable<A> {
 
     fn handle_failure(&mut self, error: Error) -> Result<()> {
         if self.has_snapshot {
+            self.stale = true;
             self.warning.get_or_insert(error);
             Ok(())
         } else {
@@ -287,6 +307,7 @@ impl<A: ForwardTableApi> RouteSource for ForwardTable<A> {
                     return match self.parse_snapshot() {
                         Ok(()) => {
                             self.has_snapshot = true;
+                            self.stale = false;
                             Ok(())
                         }
                         Err(error) => self.handle_failure(error),
@@ -320,6 +341,154 @@ impl<A: ForwardTableApi> RouteSource for ForwardTable<A> {
 
     fn routes(&self) -> &[Route] {
         &self.routes
+    }
+}
+
+/// 路由刷新闸门：决定当前这一包是否需要真正调用 `GetIpForwardTable`。
+///
+/// - `Always`：未注册变更通知（或注册失败）时的降级行为，逐包刷新，与 C 版一致。
+/// - `Atomic`：已注册 `NotifyRouteChange2`，仅当系统回调置脏后才刷新。
+pub enum RefreshGate {
+    Always,
+    Atomic(Arc<AtomicBool>),
+}
+
+impl RefreshGate {
+    fn take_dirty(&self) -> bool {
+        match self {
+            Self::Always => true,
+            // 用 `swap` 而非 `load`：判断与清理合一，原子且只碰一次缓存行；
+            // 即使在刷新期间又有变化到达，回调会把标记重新置位，下一包再刷，最坏延迟一个包。
+            Self::Atomic(flag) => flag.swap(false, Ordering::Relaxed),
+        }
+    }
+}
+
+/// 系统线程回调：只置脏标记，不做其他工作，因此不与主循环产生数据竞争。
+unsafe extern "system" fn route_change_callback(
+    caller_context: *const c_void,
+    _row: *const c_void,
+    _notification_type: i32,
+) {
+    // SAFETY: `caller_context` 来自 `RouteNotifier::register` 的 `Arc::into_raw`；
+    // 只要通知未注销且 `RouteNotifier` 未析构，该 `Arc` 就一直持有有效分配。
+    let flag = unsafe { &*(caller_context as *const AtomicBool) };
+    flag.store(true, Ordering::Relaxed);
+}
+
+/// `NotifyRouteChange2` 的注册句柄。Drop 时注销通知，避免回调悬垂。
+pub struct RouteNotifier {
+    handle: *mut c_void,
+    flag: Arc<AtomicBool>,
+}
+
+impl RouteNotifier {
+    /// 注册路由变更通知。失败时返回 Win32 错误码，调用方应降级为逐包刷新。
+    pub fn register() -> std::result::Result<Self, u32> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let context = Arc::into_raw(Arc::clone(&flag)) as *const c_void;
+        let mut handle: *mut c_void = ptr::null_mut();
+        let code = unsafe {
+            NotifyRouteChange2(
+                AF_INET as u16,
+                route_change_callback,
+                context,
+                // FALSE：首次刷新由 `Gated` 强制完成，不依赖初始通知的到达时机。
+                0,
+                &mut handle,
+            )
+        };
+        if code != 0 {
+            // 注册失败：回收传出去的 Arc，避免泄漏。
+            unsafe { drop(Arc::from_raw(context as *const AtomicBool)) };
+            return Err(code);
+        }
+        Ok(Self { handle, flag })
+    }
+
+    fn gate(&self) -> RefreshGate {
+        RefreshGate::Atomic(Arc::clone(&self.flag))
+    }
+}
+
+impl Drop for RouteNotifier {
+    fn drop(&mut self) {
+        unsafe {
+            let code = CancelMibChangeNotify2(self.handle);
+            if code == 0 {
+                drop(Arc::from_raw(Arc::as_ptr(&self.flag)));
+            } else {
+                // 未能确认回调已停止：故意保留传给系统的那份 Arc 引用。
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: CancelMibChangeNotify2 failed: {code}"
+                );
+            }
+        }
+    }
+}
+
+/// 在路由快照前加一道闸门：未收到系统变更通知时直接复用上一份成功快照。
+///
+/// 收到异步通知后的下一次合格收包时刷新；失败沿用旧表，并定时重试。
+pub struct Gated<A: ForwardTableApi> {
+    table: ForwardTable<A>,
+    gate: RefreshGate,
+    first: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Gated<Win32ForwardTableApi> {
+    pub fn new(notifier: Option<&RouteNotifier>) -> Self {
+        Self {
+            table: ForwardTable::new(),
+            gate: match notifier {
+                Some(n) => n.gate(),
+                None => RefreshGate::Always,
+            },
+            first: true,
+            retry_at: None,
+        }
+    }
+}
+
+impl<A: ForwardTableApi> Gated<A> {
+    pub fn with_api(api: A, initial_words: usize, gate: RefreshGate) -> Self {
+        Self {
+            table: ForwardTable::with_api(api, initial_words),
+            gate,
+            first: true,
+            retry_at: None,
+        }
+    }
+
+    pub fn take_warning(&mut self) -> Option<Error> {
+        self.table.take_warning()
+    }
+    fn refresh_with_clock(&mut self, now: impl Fn() -> Instant) -> Result<()> {
+        if self.retry_at.is_some_and(|deadline| now() < deadline) {
+            // 冷却期间不消费通知，避免变化风暴导致逐包重试。
+            return Ok(());
+        }
+        let dirty = self.gate.take_dirty();
+        if !self.first && !dirty && self.retry_at.is_none() {
+            return Ok(());
+        }
+        self.table.refresh()?;
+        self.first = false;
+        self.retry_at = self.table.stale.then(|| now() + SNAPSHOT_RETRY_INTERVAL);
+        Ok(())
+    }
+}
+
+impl<A: ForwardTableApi> RouteSource for Gated<A> {
+    fn refresh(&mut self) -> Result<()> {
+        self.refresh_with_clock(Instant::now)
+    }
+
+    fn routes(&self) -> &[Route] {
+        self.table.routes()
     }
 }
 
@@ -453,11 +622,13 @@ impl Socket {
             )
         };
         if result != 0 {
-            let code = unsafe { WSAGetLastError() } as u32;
-            if code == WSAEWOULDBLOCK {
-                return Ok(());
-            }
-            return Err(win32_error("WSASend", code));
+            return Err(last_socket_error("WSASendTo"));
+        }
+        if sent as usize != parts.len() {
+            return Err(Error::IncompleteSend {
+                expected: parts.len(),
+                sent,
+            });
         }
         Ok(())
     }
@@ -522,11 +693,29 @@ fn route_has_src(routes: &[Route], src: Ipv4Addr) -> bool {
     routes.iter().any(|route| route.next_hop == src)
 }
 
+/// 程序侧发送统计；提交成功不代表网卡或对端收到。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendStats {
+    pub submitted: u64,
+    pub create_failed: u64,
+    pub would_block: u64,
+    pub send_failed: u64,
+}
+
+fn report_counted_io_error(count: &mut u64, category: &str, error: &Error) {
+    *count = count.saturating_add(1);
+    // 首次报告，然后在 2、4、8……次报告，避免持续错误淹没日志。
+    if count.is_power_of_two() {
+        eprintln!("warning: {category} (count={count}): {error}");
+    }
+}
+
 /// 按源地址缓存 RAW 套接字：稳态下每个包不再创建/关闭套接字。
 /// 发送失败或路由消失的通道会被淘汰，下一个包按原行为重新建链。
 pub struct RawSocketSink<F: ChannelFactory = Win32ChannelFactory> {
     factory: F,
     channels: Vec<Channel<F::Socket>>,
+    stats: SendStats,
 }
 
 impl RawSocketSink<Win32ChannelFactory> {
@@ -540,7 +729,12 @@ impl<F: ChannelFactory> RawSocketSink<F> {
         Self {
             factory,
             channels: Vec::with_capacity(8),
+            stats: SendStats::default(),
         }
+    }
+
+    pub fn stats(&self) -> SendStats {
+        self.stats
     }
 
     #[cfg(test)]
@@ -579,16 +773,35 @@ impl<F: ChannelFactory> PacketSink for RawSocketSink<F> {
                     self.channels.len() - 1
                 }
                 Err(error) => {
-                    report_error(&error, false);
+                    report_counted_io_error(
+                        &mut self.stats.create_failed,
+                        "channel setup failed",
+                        &error,
+                    );
                     return Ok(());
                 }
             },
         };
 
         let outcome = self.channels[index].socket.send(parts, checksum, src);
-        if let Err(error) = outcome {
-            self.channels[index].healthy = false;
-            report_error(&error, false);
+        match outcome {
+            Ok(()) => self.stats.submitted = self.stats.submitted.saturating_add(1),
+            Err(
+                error @ Error::Win32 {
+                    code: WSAEWOULDBLOCK,
+                    ..
+                },
+            ) => {
+                report_counted_io_error(
+                    &mut self.stats.would_block,
+                    "send would block; datagram skipped",
+                    &error,
+                );
+            }
+            Err(error) => {
+                self.channels[index].healthy = false;
+                report_counted_io_error(&mut self.stats.send_failed, "send failed", &error);
+            }
         }
         Ok(())
     }
@@ -627,7 +840,7 @@ impl Listener {
         if result == 0 {
             Ok(received as usize)
         } else {
-            Err(win32_error("WSARecvMsg", unsafe { WSAGetLastError() } as u32))
+            Err(last_socket_error("WSARecv"))
         }
     }
 }
@@ -679,23 +892,45 @@ pub fn usage() -> ! {
     std::process::exit(1)
 }
 
-/// 控制台主循环。单线程事件循环，不需要锁、原子变量或跨线程共享状态。
+/// 控制台收发在单线程运行；系统路由回调只置原子脏标记。
 pub fn run_loop() -> Result<()> {
     let mut wsa_data = WsaData {
         reserved: [0; 1024],
     };
-    if unsafe { WSAStartup(0x0202, &mut wsa_data) } != 0 {
-        return Err(win32_error("WSAStartup", unsafe { WSAGetLastError() } as u32));
+    let code = unsafe { WSAStartup(0x0202, &mut wsa_data) };
+    if code != 0 {
+        return Err(win32_error("WSAStartup", code as u32));
     }
     let _wsa_guard = WsaGuard;
 
     let listener = Listener::new()?;
-    let mut routes = ForwardTable::new();
+    // 注册路由变更通知；失败时静默降级为逐包刷新（与 C 版一致），功能不回退。
+    // 声明在 routes 之前，保证注销晚于最后一份快照的读取。
+    let notifier = match RouteNotifier::register() {
+        Ok(notifier) => Some(notifier),
+        Err(code) => {
+            report_error(&win32_error("NotifyRouteChange2", code), false);
+            None
+        }
+    };
+    let mut routes = Gated::new(notifier.as_ref());
     let mut sink = RawSocketSink::new();
     let mut buffer = [0u8; BUFFER_SIZE];
 
+    let mut oversized = 0u64;
     loop {
-        let len = listener.recv(&mut buffer)?;
+        let len = match listener.recv(&mut buffer) {
+            Ok(len) => len,
+            Err(
+                error @ Error::Win32 {
+                    code: WSAEMSGSIZE, ..
+                },
+            ) => {
+                report_counted_io_error(&mut oversized, "oversized datagram discarded", &error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         {
             // Relay 只是两个可变借用，按包构造无分配；作用域结束才能读取路由表警告。
             let mut relay = crate::core::Relay::new(&mut routes, &mut sink);
@@ -1025,6 +1260,7 @@ mod tests {
         sink.send(src, test_parts(), 1).unwrap();
         assert_eq!(creates.get(), 1);
         assert_eq!(sink.channel_count(), 0);
+        assert_eq!(sink.stats().create_failed, 1);
 
         fail_create.set(false);
         sink.send(src, test_parts(), 1).unwrap();
@@ -1050,6 +1286,35 @@ mod tests {
         assert_eq!(creates.get(), 2);
         assert_eq!(sink.channel_count(), 1);
         assert!(sink.channels[0].healthy);
+        assert_eq!(sink.stats().send_failed, 1);
+        assert_eq!(sink.stats().submitted, 2);
+    }
+
+    #[test]
+    fn would_block_counts_as_skipped_without_invalidating_channel() {
+        struct Blocked;
+        impl ChannelFactory for Blocked {
+            type Socket = Self;
+            fn create(&self, _: Ipv4Addr) -> Result<Self> {
+                Ok(Self)
+            }
+        }
+        impl ChannelSocket for Blocked {
+            fn send(&self, _: PacketParts<'_>, _: u16, _: Ipv4Addr) -> Result<()> {
+                Err(win32_error("WSASendTo", WSAEWOULDBLOCK))
+            }
+        }
+        let mut sink = RawSocketSink::with_factory(Blocked);
+        sink.send(Ipv4Addr::new(192, 0, 2, 1), test_parts(), 1)
+            .unwrap();
+        assert_eq!(
+            sink.stats(),
+            SendStats {
+                would_block: 1,
+                ..SendStats::default()
+            }
+        );
+        assert!(sink.channels[0].healthy);
     }
 
     #[test]
@@ -1067,6 +1332,107 @@ mod tests {
         assert_eq!(creates.get(), 2);
     }
 
+    /// 首包必须强制刷新：此时变更通知尚未到达，空表会导致全部网卡漏转。
+    #[test]
+    fn gated_forces_refresh_on_first_packet() {
+        let flag = Arc::new(AtomicBool::new(false));
+        // 只提供一份快照：若首包没刷新，路由会为空，断言即失败。
+        let api = MockApi {
+            steps: vec![Step::Rows(ROWS)].into(),
+        };
+        let mut gated = Gated::with_api(api, 1024, RefreshGate::Atomic(Arc::clone(&flag)));
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 2, "首包应强制读取真实路由表");
+    }
+
+    /// 未置脏时不刷新：`MockApi` 步骤耗尽后一旦被调用就会 panic，
+    /// 因此“不 panic 且保留旧快照”即可证明确实跳过了内核调用。
+    #[test]
+    fn gated_skips_refresh_when_not_dirty() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let api = MockApi {
+            steps: vec![Step::Rows(ROWS)].into(),
+        };
+        let mut gated = Gated::with_api(api, 1024, RefreshGate::Atomic(Arc::clone(&flag)));
+        gated.refresh().unwrap(); // 首包消费唯一步骤
+        let before = gated.routes().to_vec();
+
+        // 未置脏：再刷新三次都应直接复用快照，不得触达 API（否则 panic）。
+        for _ in 0..3 {
+            gated.refresh().unwrap();
+        }
+        assert_eq!(gated.routes(), before);
+    }
+
+    /// 置脏后必须刷新，且脏标记被 `swap` 一次性消费，不会重复刷新。
+    #[test]
+    fn gated_refreshes_when_dirty_and_consumes_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let api = MockApi {
+            steps: vec![Step::Rows(ROWS), Step::Rows(&[GOOD])].into(),
+        };
+        let mut gated = Gated::with_api(api, 1024, RefreshGate::Atomic(Arc::clone(&flag)));
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 2);
+
+        flag.store(true, Ordering::Relaxed);
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 1, "置脏后应读到新快照");
+
+        // 标记已被消费：再刷新不得触达 API（步骤耗尽会 panic）。
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 1);
+    }
+
+    /// 注册失败降级：`Always` 语义必须逐包刷新，与 C 版一致。
+    #[test]
+    fn gated_retries_stale_snapshot_without_new_notification() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let api = MockApi {
+            steps: vec![
+                Step::Rows(ROWS),
+                Step::Fail(87),
+                Step::Fail(87),
+                Step::Rows(&[GOOD]),
+            ]
+            .into(),
+        };
+        let mut gated = Gated::with_api(api, 1024, RefreshGate::Atomic(Arc::clone(&flag)));
+        let now = Instant::now();
+        gated.refresh_with_clock(|| now).unwrap();
+        flag.store(true, Ordering::Relaxed);
+        gated.refresh_with_clock(|| now).unwrap();
+        assert!(gated.take_warning().is_some());
+        gated.refresh_with_clock(|| now).unwrap();
+        assert!(gated.take_warning().is_none());
+        gated
+            .refresh_with_clock(|| now + SNAPSHOT_RETRY_INTERVAL)
+            .unwrap();
+        assert!(gated.take_warning().is_some());
+        assert_eq!(gated.routes().len(), 2);
+        gated
+            .refresh_with_clock(|| now + SNAPSHOT_RETRY_INTERVAL * 2)
+            .unwrap();
+        assert_eq!(gated.routes().len(), 1);
+        gated
+            .refresh_with_clock(|| now + SNAPSHOT_RETRY_INTERVAL * 3)
+            .unwrap();
+        assert!(gated.take_warning().is_none());
+    }
+
+    #[test]
+    fn gated_always_gate_refreshes_every_packet() {
+        let api = MockApi {
+            steps: vec![Step::Rows(ROWS), Step::Rows(&[GOOD]), Step::Rows(&[GOOD2])].into(),
+        };
+        let mut gated = Gated::with_api(api, 1024, RefreshGate::Always);
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 2);
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 1);
+        gated.refresh().unwrap();
+        assert_eq!(gated.routes().len(), 1);
+    }
     #[test]
     fn route_has_src_matches_next_hop() {
         let routes = [Route {

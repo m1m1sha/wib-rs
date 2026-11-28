@@ -23,11 +23,19 @@ pub const PROTO_UDP: u8 = 17;
 const IP_SRCADDR_POS: usize = 12;
 const IP_DSTADDR_POS: usize = 16;
 const IP_TTL_POS: usize = 8;
+const IP_PROTOCOL_POS: usize = 9;
+const IP_TOTAL_LENGTH_POS: usize = 2;
+const IP_FRAGMENT_POS: usize = 6;
+const IP_MORE_FRAGMENTS: u16 = 0x2000;
+const IP_FRAGMENT_OFFSET_MASK: u16 = 0x1fff;
+const UDP_LENGTH_POS: usize = 4;
 
 #[derive(Debug)]
 pub enum Error {
     /// Win32/Winsock 调用失败；`func` 与原 C 版打印的函数名一致。
     Win32 { func: &'static str, code: u32 },
+    /// Winsock 报告的发送字节数与完整 UDP 数据报不符。
+    IncompleteSend { expected: usize, sent: u32 },
     /// 路由表声明的条目数超过缓冲区容量，拒绝越界读取。
     ForwardTableOverflow { entries: usize, capacity: usize },
 }
@@ -36,6 +44,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Win32 { func, code } => write!(f, "{} failed with error code {}", func, code),
+            Error::IncompleteSend { expected, sent } => {
+                write!(f, "WSASend sent {sent} bytes; expected {expected}")
+            }
             Error::ForwardTableOverflow { entries, capacity } => write!(
                 f,
                 "GetIpForwardTable returned {} entries but buffer holds {}",
@@ -100,9 +111,29 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// 判定顺序与原实现一致：长度 >= 28、目的地址为 255.255.255.255。
+    /// 只接受完整的 IPv4 UDP 全局广播报文；拒绝 IP 选项、分片及长度不符的报文。
     pub fn parse(buffer: &'a [u8]) -> Result<Option<Self>> {
         if buffer.len() < IP_HEADER_SIZE + UDP_HEADER_SIZE {
+            return Ok(None);
+        }
+        // 高 4 位为 IPv4 版本 4，低 4 位为固定首部长度 5（无选项）。
+        if buffer[0] != 0x45 || buffer[IP_PROTOCOL_POS] != PROTO_UDP {
+            return Ok(None);
+        }
+        let fragment = u16::from_be_bytes([buffer[IP_FRAGMENT_POS], buffer[IP_FRAGMENT_POS + 1]]);
+        // MF 或非零分片偏移都表示分片；DF 不影响接受。
+        if fragment & (IP_MORE_FRAGMENTS | IP_FRAGMENT_OFFSET_MASK) != 0 {
+            return Ok(None);
+        }
+        let total_len =
+            u16::from_be_bytes([buffer[IP_TOTAL_LENGTH_POS], buffer[IP_TOTAL_LENGTH_POS + 1]]);
+        // 接收切片恰好对应一个 IP 报文，不接受截断或额外尾部字节。
+        if usize::from(total_len) != buffer.len() {
+            return Ok(None);
+        }
+        let udp = &buffer[IP_HEADER_SIZE..];
+        let udp_len = u16::from_be_bytes([udp[UDP_LENGTH_POS], udp[UDP_LENGTH_POS + 1]]);
+        if usize::from(udp_len) != udp.len() {
             return Ok(None);
         }
         let dst = Ipv4Addr::from([
@@ -124,7 +155,7 @@ impl<'a> Packet<'a> {
             ttl: buffer[IP_TTL_POS],
             src,
             dst,
-            udp: &buffer[IP_HEADER_SIZE..],
+            udp,
         }))
     }
 
@@ -386,11 +417,16 @@ mod tests {
 
     fn make_packet(src: Ipv4Addr, ttl: u8, udp: &[u8]) -> Vec<u8> {
         let mut packet = vec![0u8; IP_HEADER_SIZE];
+        packet[0] = 0x45;
+        let total_len = u16::try_from(IP_HEADER_SIZE + udp.len()).unwrap();
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
         packet[IP_TTL_POS] = ttl;
         packet[9] = PROTO_UDP;
         packet[12..16].copy_from_slice(&src.octets());
         packet[16..20].copy_from_slice(&BROADCAST.octets());
         packet.extend_from_slice(udp);
+        let udp_len = u16::try_from(udp.len()).unwrap();
+        packet[IP_HEADER_SIZE + 4..IP_HEADER_SIZE + 6].copy_from_slice(&udp_len.to_be_bytes());
         packet
     }
 
@@ -447,12 +483,12 @@ mod tests {
         let mut packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
         packet[16] = 10;
         assert!(Packet::parse(&packet).unwrap().is_none());
-        let mut packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
-        packet[16..20].copy_from_slice(&BROADCAST.octets());
+        let packet = make_packet(Ipv4Addr::new(192, 168, 1, 5), 64, &[0u8; 8]);
         let parsed = Packet::parse(&packet).unwrap().unwrap();
         assert_eq!(parsed.ttl, 64);
         assert_eq!(parsed.src, Ipv4Addr::new(192, 168, 1, 5));
-        assert_eq!(parsed.udp.len(), 8);
+        assert_eq!(parsed.dst, BROADCAST);
+        assert_eq!(parsed.udp, &[0, 0, 0, 0, 0, 8, 0, 0]);
     }
 
     #[test]
@@ -473,7 +509,7 @@ mod tests {
             rebuilt.extend_from_slice(&[0xAB, 0xCD]);
             rebuilt.extend_from_slice(parts.tail);
             rebuilt[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2].fill(0);
-            let mut expected = udp.clone();
+            let mut expected = packet[IP_HEADER_SIZE..].to_vec();
             expected[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2].fill(0);
             assert_eq!(rebuilt, expected, "len={}", len);
         }
@@ -513,6 +549,7 @@ mod tests {
         udp[UDP_CHECKSUM_POS] = 0xAB;
         udp[UDP_CHECKSUM_POS + 1] = 0xCD;
         let packet = make_packet(src, 64, &udp);
+        let udp = &packet[IP_HEADER_SIZE..];
         let mut routes = MockRoutes::new(vec![
             Route { next_hop: src },
             Route { next_hop: LOOPBACK },
@@ -530,7 +567,7 @@ mod tests {
         assert_eq!(sink.sends[1].0, r2);
         for (next_hop, bytes) in &sink.sends {
             assert_eq!(
-                rfc1071_reference(&udp, *next_hop, BROADCAST).to_le_bytes(),
+                rfc1071_reference(udp, *next_hop, BROADCAST).to_le_bytes(),
                 bytes[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
             );
             assert_eq!(bytes.len(), udp.len());

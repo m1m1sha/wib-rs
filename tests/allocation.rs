@@ -64,10 +64,15 @@ fn steady_state_relay_performs_zero_heap_allocations() {
     let src = Ipv4Addr::new(192, 168, 1, 5);
     let target = Ipv4Addr::new(10, 0, 0, 1);
     let mut udp = vec![0u8; 96];
+    let udp_len = u16::try_from(udp.len()).unwrap();
+    udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
     udp[UDP_CHECKSUM_POS] = 0xAA;
     udp[UDP_CHECKSUM_POS + 1] = 0xBB;
 
     let mut raw = vec![0u8; IP_HEADER_SIZE + udp.len()];
+    raw[0] = 0x45;
+    let total_len = u16::try_from(raw.len()).unwrap();
+    raw[2..4].copy_from_slice(&total_len.to_be_bytes());
     raw[8] = 64;
     raw[9] = PROTO_UDP;
     raw[12..16].copy_from_slice(&src.octets());

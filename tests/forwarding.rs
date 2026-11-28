@@ -72,11 +72,16 @@ impl PacketSink for Sink {
 
 fn packet(src: Ipv4Addr, ttl: u8, udp: &[u8]) -> Vec<u8> {
     let mut raw = vec![0u8; IP_HEADER_SIZE];
+    raw[0] = 0x45;
+    let total_len = u16::try_from(IP_HEADER_SIZE + udp.len()).unwrap();
+    raw[2..4].copy_from_slice(&total_len.to_be_bytes());
     raw[8] = ttl;
     raw[9] = PROTO_UDP;
     raw[12..16].copy_from_slice(&src.octets());
     raw[16..20].copy_from_slice(&BROADCAST.octets());
     raw.extend_from_slice(udp);
+    let udp_len = u16::try_from(udp.len()).unwrap();
+    raw[IP_HEADER_SIZE + 4..IP_HEADER_SIZE + 6].copy_from_slice(&udp_len.to_be_bytes());
     raw
 }
 
@@ -141,9 +146,10 @@ fn normal_flow_relays_to_every_eligible_route_in_order() {
         Route { next_hop: second },
     ]);
     let mut sink = Sink::default();
-    Relay::new(&mut routes, &mut sink)
-        .handle(&packet(src, 64, &udp))
-        .unwrap();
+    let mut raw = packet(src, 64, &udp);
+    raw[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF 不代表已经分片
+    let udp = &raw[IP_HEADER_SIZE..];
+    Relay::new(&mut routes, &mut sink).handle(&raw).unwrap();
 
     assert_eq!(routes.refresh_calls, 1);
     assert_eq!(sink.prepare_calls, 1);
@@ -154,7 +160,7 @@ fn normal_flow_relays_to_every_eligible_route_in_order() {
     for (next_hop, bytes) in &sink.sent {
         assert_eq!(bytes.len(), udp.len());
         assert_eq!(
-            rfc1071_reference(&udp, *next_hop, BROADCAST).to_le_bytes(),
+            rfc1071_reference(udp, *next_hop, BROADCAST).to_le_bytes(),
             bytes[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
         );
         assert_eq!(&bytes[..UDP_CHECKSUM_POS], &udp[..UDP_CHECKSUM_POS]);
@@ -197,6 +203,53 @@ fn boundary_packets_are_ignored_before_touching_routes() {
 }
 
 #[test]
+fn malformed_or_unsupported_packets_do_not_touch_routes_or_sink() {
+    let src = Ipv4Addr::new(192, 168, 1, 5);
+    let valid = packet(src, 64, &[0; 16]);
+    let mut with_options = valid.clone();
+    with_options.splice(IP_HEADER_SIZE..IP_HEADER_SIZE, [1, 1, 0, 0]);
+    with_options[0] = 0x46;
+    with_options[2..4].copy_from_slice(&40u16.to_be_bytes());
+
+    let mut with_trailing_byte = valid.clone();
+    with_trailing_byte.push(0);
+    let mut cases = vec![
+        ("IPv4 选项", with_options),
+        ("接收截断", valid[..valid.len() - 1].to_vec()),
+        ("额外尾部字节", with_trailing_byte),
+    ];
+    for (name, offset, bytes) in [
+        ("非 IPv4", 0, &[0x65][..]),
+        ("IHL 不足", 0, &[0x44][..]),
+        ("非 UDP", 9, &[6][..]),
+        ("首片（MF）", 6, &[0x20, 0x00][..]),
+        ("末片（非零偏移）", 6, &[0x00, 0x01][..]),
+        ("IP 总长小于首部", 2, &[0, 19][..]),
+        ("IP 总长短于缓冲区", 2, &[0, 35][..]),
+        ("IP 总长长于缓冲区", 2, &[0, 37][..]),
+        ("UDP 长度不足 8", IP_HEADER_SIZE + 4, &[0, 7][..]),
+        ("UDP 长度短于 IP 载荷", IP_HEADER_SIZE + 4, &[0, 15][..]),
+        ("UDP 长度长于 IP 载荷", IP_HEADER_SIZE + 4, &[0, 17][..]),
+    ] {
+        let mut raw = valid.clone();
+        raw[offset..offset + bytes.len()].copy_from_slice(bytes);
+        cases.push((name, raw));
+    }
+
+    for (name, raw) in cases {
+        let mut routes = Routes::new(vec![Route {
+            next_hop: Ipv4Addr::new(10, 0, 0, 1),
+        }]);
+        let mut sink = Sink::default();
+        assert!(Packet::parse(&raw).unwrap().is_none(), "{name}");
+        Relay::new(&mut routes, &mut sink).handle(&raw).unwrap();
+        assert_eq!(routes.refresh_calls, 0, "{name}");
+        assert_eq!(sink.prepare_calls, 0, "{name}");
+        assert!(sink.sent.is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn odd_length_and_full_buffer_checksums_match_c_implementation() {
     let src = Ipv4Addr::new(172, 16, 0, 9);
     let mut seed = 0xdead_beef;
@@ -216,7 +269,7 @@ fn odd_length_and_full_buffer_checksums_match_c_implementation() {
         assert_eq!(sink.sent.len(), 1, "len={}", len);
         assert_eq!(sink.sent[0].1.len(), len);
         assert_eq!(
-            rfc1071_reference(&udp, target, BROADCAST).to_le_bytes(),
+            rfc1071_reference(&raw[IP_HEADER_SIZE..], target, BROADCAST).to_le_bytes(),
             sink.sent[0].1[UDP_CHECKSUM_POS..UDP_CHECKSUM_POS + 2]
         );
         assert_eq!(raw.len(), IP_HEADER_SIZE + len);
