@@ -21,32 +21,64 @@ jobs:
       - name: 解析发布版本
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
-          if ([string]::IsNullOrWhiteSpace($tag)) { throw "无法确定发布 tag" }
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw '发布 tag 必须形如 v1.0.0 或 v1.0.0-rc.1'
+          }
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ASSET=wib-$tag-windows-x86_64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PRERELEASE=$($tag.Contains('-'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ASSET=wib-$tag-windows-x86_64.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PRERELEASE=$(($tag -split '\+', 2)[0].Contains('-'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Output "发布版本：$tag"
 
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: 检查构建输入
+        id: changes
+        shell: pwsh
+        run: |
+          # Tag 推送不适用 Actions paths 过滤，改用可达的上一版本标签比较。
+          $PSNativeCommandUseErrorActionPreference = $false
+          $previous = git describe --tags --match 'v[0-9]*' --exclude $env:TAG --abbrev=0 HEAD 2>$null
+          $describeCode = $LASTEXITCODE
+          if ($describeCode -ne 0) {
+            # 确认确实没有其他可达版本标签；意外错误不能当作无变化。
+            $tags = @(git tag --merged HEAD --list 'v[0-9]*' | Where-Object { $_ -ne $env:TAG })
+            if ($LASTEXITCODE -ne 0 -or $tags.Count -ne 0) { throw '无法确定用于比较的上一版本标签' }
+            'build=true' >> $env:GITHUB_OUTPUT
+            Write-Output '首个版本：构建发布产物'
+            exit 0
+          }
+          $paths = @('src', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain', 'rust-toolchain.toml', '.cargo', '.github/workflows/release.yml')
+          $changed = @(git diff --name-only --no-renames $previous HEAD -- @paths)
+          if ($LASTEXITCODE -ne 0) { throw '无法比较发布版本的构建输入' }
+          $build = $changed.Count -gt 0
+          "build=$($build.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          if ($build) { $changed | Write-Output } else { Write-Output "相对 $previous 无构建输入变化，跳过编译与发布" }
 
       - name: 安装 Rust 工具链
+        if: steps.changes.outputs.build == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: 缓存 Cargo 与构建产物
+        if: steps.changes.outputs.build == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: 运行测试
+        if: steps.changes.outputs.build == 'true'
         run: cargo test --all-targets
 
       - name: 发布构建
+        if: steps.changes.outputs.build == 'true'
         run: cargo build --release --locked
 
       - name: 生成版本变更记录
+        if: steps.changes.outputs.build == 'true'
         id: cliff
         uses: orhun/git-cliff-action@v4
         with:
@@ -55,20 +87,17 @@ jobs:
         env:
           OUTPUT: CHANGELOG.md
 
-      - name: 打包发布资产
+      - name: 准备可执行文件与 SHA256
+        if: steps.changes.outputs.build == 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/wib.exe dist/wib.exe
-          Copy-Item README.md dist/README.md
-          Copy-Item ANALYSIS.md dist/ANALYSIS.md
-          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md dist/CHANGELOG.md }
-          Compress-Archive -Path dist/* -DestinationPath $env:ASSET -Force
+          Copy-Item target/release/wib.exe $env:ASSET
           $hash = (Get-FileHash $env:ASSET -Algorithm SHA256).Hash.ToLower()
           "$hash  $env:ASSET" | Out-File -Encoding ascii "$env:ASSET.sha256"
           Write-Output "已生成 $env:ASSET（sha256=$hash）"
 
       - name: 创建 GitHub Release
+        if: steps.changes.outputs.build == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}

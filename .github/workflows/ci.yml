@@ -3,8 +3,26 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
   pull_request:
     branches: [main, dev]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 env:
