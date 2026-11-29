@@ -10,7 +10,15 @@ Windows IPv4 UDP 广播转发器，基于 [WinIPBroadcast 1.6](https://github.co
 ./wib.exe run
 ```
 
-如需从源码构建，先安装 Rust，然后运行 `cargo build --release --locked`。本项目没有第三方 crate 依赖；不提供 Windows 服务模式。也可从 [GitHub Releases](https://github.com/m1m1sha/wib-rs/releases) 获取已发布的二进制。
+如需从源码构建，先安装 Rust，然后运行 `cargo build --release --locked`。本项目没有第三方 crate 依赖；不提供 Windows 服务模式。也可从 [GitHub Releases](https://github.com/m1m1sha/wib-rs/releases) 下载 Windows x64 的 EXE、MSVC 静态库 `wib.lib`、`wib.dll`、导入库 `wib.dll.lib` 和头文件 `wib.h`；每个附件都有对应的 `.sha256` 文件，无需解压。
+
+## 嵌入其他软件
+
+Rust 宿主通过 Cargo 依赖本项目，使用 `wib::win32::Forwarder::start()`、`is_running()` 和 `stop()`。在 Windows x64 的 MSVC Rust 工具链下，使用 `cargo rustc --release --locked --lib --crate-type staticlib,cdylib` 单独构建原生库，输出在 `target/release/`。
+
+C/C++ 宿主使用 [wib.h](wib.h)。动态链接使用 `wib.dll` 和导入库 `wib.dll.lib`（定义 `WIB_USE_DLL`）；静态链接使用 `wib.lib`，并按构建输出的 `native-static-libs` 列表链接系统库。可用 `cargo rustc --release --locked --lib --crate-type staticlib -- --print native-static-libs` 查看列表。
+
+C ABI 提供 `wib_abi_version`、`wib_start`、`wib_is_running`、`wib_stop`。启动成功后由后台线程转发，仍需管理员权限。同一份库映像只允许一个后台实例，重复启动返回 183。嵌入模式不注册系统路由回调，而是按包查询路由，以便安全卸载 DLL；CLI 仍使用路由变更通知。停止会等待线程退出，可重复调用；释放 DLL 前必须调用停止，不要从 `DllMain` 调用这些接口。启动、停止返回 0 或 Windows 错误码；状态查询返回 0 或 1。
 
 ## 转发行为
 

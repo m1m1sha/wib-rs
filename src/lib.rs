@@ -1,5 +1,7 @@
-//! 可测试的库入口：核心逻辑与 Win32 适配层分离。
+//! 转发核心及 Windows 嵌入接口。
 
 pub mod core;
+#[cfg(windows)]
+pub mod ffi;
 #[cfg(windows)]
 pub mod win32;

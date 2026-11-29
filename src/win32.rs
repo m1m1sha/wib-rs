@@ -1,16 +1,19 @@
 //! Win32/Winsock 适配层：仅依赖系统 DLL；热路径上的所有缓冲区与套接字均在初始化后复用。
-//! 唯一的跨线程状态是一个原子脏标记（`NotifyRouteChange2` 路由变更回调置位），热路径上只做一次 `swap`。
+//! CLI 用系统路由变更回调标记快照过期；托管模式不注册 DLL 外部回调，由工作线程独占 Winsock 资源。
 
 use crate::core::{
     BROADCAST, BUFFER_SIZE, ERROR_INSUFFICIENT_BUFFER, Error, INITIAL_FORWARD_TABLE_SIZE, LOOPBACK,
     MIB_IPROUTE_TYPE_DIRECT, PacketParts, PacketSink, Result, Route, RouteSource, win32_error,
 };
 use std::ffi::{c_char, c_int, c_void};
+use std::io;
 use std::mem::{offset_of, size_of};
 use std::net::Ipv4Addr;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type SocketHandle = usize;
@@ -29,6 +32,8 @@ const IP_TTL: c_int = 4;
 const FIONBIO: u32 = 0x8004_667e;
 const WSAEWOULDBLOCK: u32 = 10035;
 const WSAEMSGSIZE: u32 = 10040;
+const ERROR_ALREADY_EXISTS: i32 = 183;
+const MANAGED_WAIT_MICROS: i32 = 100_000;
 
 /// 路由表 API 连续返回“缓冲区不足但尺寸未增长”时的有界重试参数。
 const MAX_STAGNANT_RETRIES: u8 = 3;
@@ -90,6 +95,19 @@ struct MibIpForwardTable {
     table: [MibIpForwardRow; 1],
 }
 
+// Winsock 的 fd_set 是 SOCKET 数组而非位图，TIMEVAL 的 long 在 32/64 位 Windows 上均为 32 位。
+#[repr(C)]
+struct FdSet {
+    count: u32,
+    sockets: [SocketHandle; 64],
+}
+
+#[repr(C)]
+struct TimeVal {
+    seconds: i32,
+    microseconds: i32,
+}
+
 #[link(name = "ws2_32")]
 unsafe extern "system" {
     fn WSAStartup(version: u16, data: *mut WsaData) -> c_int;
@@ -140,6 +158,13 @@ unsafe extern "system" {
         to_len: c_int,
         overlapped: *mut c_void,
         completion: *mut c_void,
+    ) -> c_int;
+    fn select(
+        ignored: c_int,
+        read: *mut FdSet,
+        write: *mut FdSet,
+        except: *mut FdSet,
+        timeout: *const TimeVal,
     ) -> c_int;
     fn WSAGetLastError() -> c_int;
     fn closesocket(socket: SocketHandle) -> c_int;
@@ -528,15 +553,14 @@ impl Socket {
         }
     }
 
-    /// 与原实现一致：FIONBIO 传 0（阻塞模式）。保留该冗余调用以对齐行为。
-    fn set_io_mode(&self) -> Result<()> {
-        let block: u32 = 0;
+    fn set_nonblocking(&self, enabled: bool) -> Result<()> {
+        let mode = u32::from(enabled);
         let mut returned = 0u32;
         let result = unsafe {
             WSAIoctl(
                 self.0,
                 FIONBIO,
-                &block as *const u32 as *const c_void,
+                &mode as *const u32 as *const c_void,
                 size_of::<u32>() as u32,
                 ptr::null_mut(),
                 0,
@@ -657,13 +681,27 @@ impl ChannelFactory for Win32ChannelFactory {
     type Socket = Socket;
 
     fn create(&self, src: Ipv4Addr) -> Result<Self::Socket> {
-        let socket = Socket::new()?;
-        socket.set_io_mode()?;
-        socket.set_broadcast()?;
-        socket.set_ttl_one()?;
-        socket.bind(src)?;
-        Ok(socket)
+        create_channel(src, false)
     }
+}
+
+struct ManagedChannelFactory;
+
+impl ChannelFactory for ManagedChannelFactory {
+    type Socket = Socket;
+
+    fn create(&self, src: Ipv4Addr) -> Result<Self::Socket> {
+        create_channel(src, true)
+    }
+}
+
+fn create_channel(src: Ipv4Addr, nonblocking: bool) -> Result<Socket> {
+    let socket = Socket::new()?;
+    socket.set_nonblocking(nonblocking)?;
+    socket.set_broadcast()?;
+    socket.set_ttl_one()?;
+    socket.bind(src)?;
+    Ok(socket)
 }
 
 impl ChannelSocket for Socket {
@@ -702,10 +740,10 @@ pub struct SendStats {
     pub send_failed: u64,
 }
 
-fn report_counted_io_error(count: &mut u64, category: &str, error: &Error) {
+fn report_counted_io_error(count: &mut u64, category: &str, error: &Error, report: bool) {
     *count = count.saturating_add(1);
     // 首次报告，然后在 2、4、8……次报告，避免持续错误淹没日志。
-    if count.is_power_of_two() {
+    if report && count.is_power_of_two() {
         eprintln!("warning: {category} (count={count}): {error}");
     }
 }
@@ -716,6 +754,7 @@ pub struct RawSocketSink<F: ChannelFactory = Win32ChannelFactory> {
     factory: F,
     channels: Vec<Channel<F::Socket>>,
     stats: SendStats,
+    report_errors: bool,
 }
 
 impl RawSocketSink<Win32ChannelFactory> {
@@ -730,6 +769,7 @@ impl<F: ChannelFactory> RawSocketSink<F> {
             factory,
             channels: Vec::with_capacity(8),
             stats: SendStats::default(),
+            report_errors: true,
         }
     }
 
@@ -777,6 +817,7 @@ impl<F: ChannelFactory> PacketSink for RawSocketSink<F> {
                         &mut self.stats.create_failed,
                         "channel setup failed",
                         &error,
+                        self.report_errors,
                     );
                     return Ok(());
                 }
@@ -796,18 +837,24 @@ impl<F: ChannelFactory> PacketSink for RawSocketSink<F> {
                     &mut self.stats.would_block,
                     "send would block; datagram skipped",
                     &error,
+                    self.report_errors,
                 );
             }
             Err(error) => {
                 self.channels[index].healthy = false;
-                report_counted_io_error(&mut self.stats.send_failed, "send failed", &error);
+                report_counted_io_error(
+                    &mut self.stats.send_failed,
+                    "send failed",
+                    &error,
+                    self.report_errors,
+                );
             }
         }
         Ok(())
     }
 }
 
-/// 监听套接字：恢复原 C 版的阻塞 WSARecv，少一次事件等待系统调用/上下文切换。
+/// 监听套接字：CLI 保留阻塞 WSARecv；托管模式设置非阻塞并使用有界等待。
 pub struct Listener {
     socket: Socket,
 }
@@ -817,6 +864,25 @@ impl Listener {
         let socket = Socket::new()?;
         socket.bind(LOOPBACK)?;
         Ok(Self { socket })
+    }
+
+    /// 仅用于托管模式。超时只结束等待，不改变 RAW 套接字状态。
+    fn wait_readable(&self) -> Result<bool> {
+        let mut read = FdSet {
+            count: 1,
+            sockets: [0; 64],
+        };
+        read.sockets[0] = self.socket.0;
+        let timeout = TimeVal {
+            seconds: 0,
+            microseconds: MANAGED_WAIT_MICROS,
+        };
+        let status = unsafe { select(0, &mut read, ptr::null_mut(), ptr::null_mut(), &timeout) };
+        if status == SOCKET_ERROR {
+            Err(last_socket_error("select"))
+        } else {
+            Ok(status > 0)
+        }
     }
 
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize> {
@@ -894,14 +960,7 @@ pub fn usage() -> ! {
 
 /// 控制台收发在单线程运行；系统路由回调只置原子脏标记。
 pub fn run_loop() -> Result<()> {
-    let mut wsa_data = WsaData {
-        reserved: [0; 1024],
-    };
-    let code = unsafe { WSAStartup(0x0202, &mut wsa_data) };
-    if code != 0 {
-        return Err(win32_error("WSAStartup", code as u32));
-    }
-    let _wsa_guard = WsaGuard;
+    let _wsa_guard = WsaGuard::start()?;
 
     let listener = Listener::new()?;
     // 注册路由变更通知；失败时静默降级为逐包刷新（与 C 版一致），功能不回退。
@@ -915,10 +974,18 @@ pub fn run_loop() -> Result<()> {
     };
     let mut routes = Gated::new(notifier.as_ref());
     let mut sink = RawSocketSink::new();
-    let mut buffer = [0u8; BUFFER_SIZE];
+    run_packets(&listener, &mut routes, &mut sink, None)
+}
 
+fn run_packets<F: ChannelFactory>(
+    listener: &Listener,
+    routes: &mut Gated<Win32ForwardTableApi>,
+    sink: &mut RawSocketSink<F>,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut buffer = [0u8; BUFFER_SIZE];
     let mut oversized = 0u64;
-    loop {
+    while !stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         let len = match listener.recv(&mut buffer) {
             Ok(len) => len,
             Err(
@@ -926,23 +993,189 @@ pub fn run_loop() -> Result<()> {
                     code: WSAEMSGSIZE, ..
                 },
             ) => {
-                report_counted_io_error(&mut oversized, "oversized datagram discarded", &error);
+                report_counted_io_error(
+                    &mut oversized,
+                    "oversized datagram discarded",
+                    &error,
+                    stop.is_none(),
+                );
+                continue;
+            }
+            Err(Error::Win32 {
+                code: WSAEWOULDBLOCK,
+                ..
+            }) if stop.is_some() => {
+                listener.wait_readable()?;
                 continue;
             }
             Err(error) => return Err(error),
         };
         {
             // Relay 只是两个可变借用，按包构造无分配；作用域结束才能读取路由表警告。
-            let mut relay = crate::core::Relay::new(&mut routes, &mut sink);
+            let mut relay = crate::core::Relay::new(routes, sink);
             relay.handle(&buffer[..len])?;
         }
-        if let Some(warning) = routes.take_warning() {
+        if let Some(warning) = routes.take_warning().filter(|_| stop.is_none()) {
             report_error(&warning, false);
         }
+    }
+    Ok(())
+}
+
+static MANAGED_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 托管的后台转发器。每份已加载的库同一时刻只允许一个工作线程转发。
+///
+/// 应在卸载 DLL 前从正常调用线程停止或销毁它，不能在 DllMain 中启动或等待它退出。
+pub struct Forwarder {
+    stop_requested: Arc<AtomicBool>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Forwarder {
+    /// 等待工作线程完成 Winsock 初始化、RAW 监听绑定和非阻塞配置。重复启动返回 183。
+    pub fn start() -> io::Result<Self> {
+        Self::start_with(&MANAGED_ACTIVE, || {
+            let managed = ManagedSockets::new().map_err(to_io_error)?;
+            Ok(move |stop: &AtomicBool| managed.run(stop).map_err(to_io_error))
+        })
+    }
+
+    fn start_with<R>(
+        active: &'static AtomicBool,
+        initialize: impl FnOnce() -> io::Result<R> + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        R: FnOnce(&AtomicBool) -> io::Result<()>,
+    {
+        let permit = ManagedPermit::acquire(active)?;
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_requested);
+        let (ready_tx, ready_rx) = sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("wib-forwarder".into())
+            .spawn(move || {
+                let _permit = permit;
+                let run = initialize()?;
+                if ready_tx.send(()).is_ok() {
+                    run(&worker_stop)
+                } else {
+                    Ok(())
+                }
+            })?;
+
+        if ready_rx.recv().is_err() {
+            // 初始化失败/异常退出：先 join，确保资源和独占令牌均已释放，再报告原因。
+            join_worker(worker)?;
+            return Err(io::Error::other(
+                "forwarder worker exited before initialization",
+            ));
+        }
+        Ok(Self {
+            stop_requested,
+            worker: Some(worker),
+        })
+    }
+
+    /// 请求停止并等待线程退出；已停止则直接成功。线程的运行期错误在此返回。
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.stop_requested.store(true, Ordering::Relaxed);
+        match self.worker.take() {
+            Some(worker) => join_worker(worker),
+            None => Ok(()),
+        }
+    }
+
+    /// 返回工作线程的当前状态；该状态可能在调用返回后立即改变。
+    pub fn is_running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+struct ManagedPermit(&'static AtomicBool);
+
+impl ManagedPermit {
+    fn acquire(active: &'static AtomicBool) -> io::Result<Self> {
+        active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS))?;
+        Ok(Self(active))
+    }
+}
+
+impl Drop for ManagedPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn join_worker(worker: JoinHandle<io::Result<()>>) -> io::Result<()> {
+    worker
+        .join()
+        .map_err(|_| io::Error::other("forwarder worker panicked"))?
+}
+
+fn to_io_error(error: Error) -> io::Error {
+    match error {
+        Error::Win32 { code, .. } => io::Error::from_raw_os_error(code as i32),
+        other => io::Error::other(other),
+    }
+}
+
+struct ManagedSockets {
+    listener: Listener,
+    sink: RawSocketSink<ManagedChannelFactory>,
+    routes: Gated<Win32ForwardTableApi>,
+    // 字段按声明顺序析构，监听及发送套接字均先于 WSACleanup 关闭。
+    _wsa_guard: WsaGuard,
+}
+
+impl ManagedSockets {
+    fn new() -> Result<Self> {
+        let wsa = WsaGuard::start()?;
+        let listener = Listener::new()?;
+        listener.socket.set_nonblocking(true)?;
+        let mut sink = RawSocketSink::with_factory(ManagedChannelFactory);
+        // 宿主可能将 stderr 重定向至阻塞管道，工作线程不能等待日志写入。
+        sink.report_errors = false;
+        // 不注册系统回调：注销失败时即使保留 Arc，也不能防止系统跳到已卸载的 DLL 代码。
+        // 采用既有降级路径，按合格收包刷新路由，并保留快照失败回退。
+        Ok(Self {
+            listener,
+            sink,
+            routes: Gated::new(None),
+            _wsa_guard: wsa,
+        })
+    }
+
+    fn run(mut self, stop: &AtomicBool) -> Result<()> {
+        run_packets(&self.listener, &mut self.routes, &mut self.sink, Some(stop))
     }
 }
 
 struct WsaGuard;
+
+impl WsaGuard {
+    fn start() -> Result<Self> {
+        let mut data = WsaData {
+            reserved: [0; 1024],
+        };
+        let code = unsafe { WSAStartup(0x0202, &mut data) };
+        if code == 0 {
+            Ok(Self)
+        } else {
+            Err(win32_error("WSAStartup", code as u32))
+        }
+    }
+}
 impl Drop for WsaGuard {
     fn drop(&mut self) {
         unsafe { WSACleanup() };
@@ -953,6 +1186,105 @@ impl Drop for WsaGuard {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::net::UdpSocket;
+    use std::os::windows::io::IntoRawSocket;
+
+    fn run_until_stopped(stop: &AtomicBool) -> io::Result<()> {
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_initialization_failure_preserves_code_and_allows_restart() {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let failed = Forwarder::start_with::<fn(&AtomicBool) -> io::Result<()>>(&ACTIVE, || {
+            Err(to_io_error(win32_error("WSASocket", 10013)))
+        });
+        assert_eq!(failed.err().unwrap().raw_os_error(), Some(10013));
+        let mut next = Forwarder::start_with(&ACTIVE, || Ok(run_until_stopped)).unwrap();
+        assert!(next.is_running());
+        next.stop().unwrap();
+    }
+
+    #[test]
+    fn managed_start_waits_for_initialization_and_stop_joins() {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (initialized_tx, initialized_rx) = sync_channel(1);
+        let (stopped_tx, stopped_rx) = sync_channel(1);
+        let mut worker = Forwarder::start_with(&ACTIVE, move || {
+            initialized_tx.send(()).unwrap();
+            Ok(move |stop: &AtomicBool| {
+                run_until_stopped(stop)?;
+                stopped_tx.send(()).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+        initialized_rx.try_recv().unwrap();
+        assert!(worker.is_running());
+        let duplicate = Forwarder::start_with(&ACTIVE, || Ok(run_until_stopped));
+        assert_eq!(duplicate.err().unwrap().raw_os_error(), Some(183));
+        worker.stop().unwrap();
+        stopped_rx.try_recv().unwrap();
+        assert!(!worker.is_running());
+        worker.stop().unwrap();
+    }
+
+    #[test]
+    fn managed_drop_joins_and_releases_single_instance() {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (stopped_tx, stopped_rx) = sync_channel(1);
+        let worker = Forwarder::start_with(&ACTIVE, move || {
+            Ok(move |stop: &AtomicBool| {
+                run_until_stopped(stop)?;
+                stopped_tx.send(()).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+        drop(worker);
+        stopped_rx.try_recv().unwrap();
+        let mut next = Forwarder::start_with(&ACTIVE, || Ok(run_until_stopped)).unwrap();
+        next.stop().unwrap();
+    }
+
+    #[test]
+    fn managed_stop_returns_worker_error_once() {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let mut worker = Forwarder::start_with(&ACTIVE, || {
+            Ok(|_: &AtomicBool| Err(io::Error::from_raw_os_error(10038)))
+        })
+        .unwrap();
+        assert_eq!(worker.stop().unwrap_err().raw_os_error(), Some(10038));
+        assert!(!worker.is_running());
+        worker.stop().unwrap();
+    }
+
+    #[test]
+    fn managed_select_times_out_without_invalidating_socket() {
+        let rx = UdpSocket::bind((LOOPBACK, 0)).unwrap();
+        let address = rx.local_addr().unwrap();
+        let tx = UdpSocket::bind((LOOPBACK, 0)).unwrap();
+        let listener = Listener {
+            socket: Socket(rx.into_raw_socket() as SocketHandle),
+        };
+        listener.socket.set_nonblocking(true).unwrap();
+        let mut data = [0u8; 1];
+        assert!(!listener.wait_readable().unwrap());
+        assert!(matches!(
+            listener.recv(&mut data),
+            Err(Error::Win32 {
+                code: WSAEWOULDBLOCK,
+                ..
+            })
+        ));
+        tx.send_to(&[42], address).unwrap();
+        assert!(listener.wait_readable().unwrap());
+        assert_eq!(listener.recv(&mut data).unwrap(), 1);
+        assert_eq!(data, [42]);
+    }
 
     #[derive(Clone, Copy)]
     struct RowSpec {

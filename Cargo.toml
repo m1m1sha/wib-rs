@@ -1,6 +1,6 @@
 [package]
 name = "wib"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "Windows IPv4 global-broadcast forwarder: console-only Rust rewrite of WinIPBroadcast 1.6 with zero-allocation hot path"
 authors = ["m1m1sha"]

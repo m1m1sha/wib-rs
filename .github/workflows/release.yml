@@ -54,7 +54,7 @@ jobs:
             Write-Output '首个版本：构建发布产物'
             exit 0
           }
-          $paths = @('src', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain', 'rust-toolchain.toml', '.cargo', '.github/workflows/release.yml')
+          $paths = @('src', 'Cargo.toml', 'Cargo.lock', 'build.rs', '.github/wib.h', 'rust-toolchain', 'rust-toolchain.toml', '.cargo', '.github/workflows/release.yml')
           $changed = @(git diff --name-only --no-renames $previous HEAD -- @paths)
           if ($LASTEXITCODE -ne 0) { throw '无法比较发布版本的构建输入' }
           $build = $changed.Count -gt 0
@@ -75,7 +75,11 @@ jobs:
 
       - name: 发布构建
         if: steps.changes.outputs.build == 'true'
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin wib
+
+      - name: 构建 MSVC 静态库和 DLL
+        if: steps.changes.outputs.build == 'true'
+        run: cargo rustc --release --locked --lib --crate-type staticlib,cdylib
 
       - name: 生成版本变更记录
         if: steps.changes.outputs.build == 'true'
@@ -87,14 +91,25 @@ jobs:
         env:
           OUTPUT: CHANGELOG.md
 
-      - name: 准备可执行文件与 SHA256
+      - name: 准备发布附件与 SHA256
         if: steps.changes.outputs.build == 'true'
         shell: pwsh
         run: |
-          Copy-Item target/release/wib.exe $env:ASSET
-          $hash = (Get-FileHash $env:ASSET -Algorithm SHA256).Hash.ToLower()
-          "$hash  $env:ASSET" | Out-File -Encoding ascii "$env:ASSET.sha256"
-          Write-Output "已生成 $env:ASSET（sha256=$hash）"
+          $dir = 'target/release-assets'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $assets = [ordered]@{
+            $env:ASSET = 'target/release/wib.exe'
+            'wib.lib' = 'target/release/wib.lib'
+            'wib.dll' = 'target/release/wib.dll'
+            'wib.dll.lib' = 'target/release/wib.dll.lib'
+            'wib.h' = '.github/wib.h'
+          }
+          foreach ($asset in $assets.GetEnumerator()) {
+            $dst = Join-Path $dir $asset.Key
+            Copy-Item -LiteralPath $asset.Value -Destination $dst
+            $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($asset.Key)" | Set-Content -LiteralPath "$dst.sha256" -Encoding ascii
+          }
 
       - name: 创建 GitHub Release
         if: steps.changes.outputs.build == 'true'
@@ -104,8 +119,16 @@ jobs:
           name: ${{ env.TAG }}
           body: ${{ steps.cliff.outputs.content }}
           files: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
+            target/release-assets/${{ env.ASSET }}
+            target/release-assets/${{ env.ASSET }}.sha256
+            target/release-assets/wib.lib
+            target/release-assets/wib.lib.sha256
+            target/release-assets/wib.dll
+            target/release-assets/wib.dll.sha256
+            target/release-assets/wib.dll.lib
+            target/release-assets/wib.dll.lib.sha256
+            target/release-assets/wib.h
+            target/release-assets/wib.h.sha256
           draft: false
           prerelease: ${{ env.PRERELEASE == 'True' }}
           fail_on_unmatched_files: true
