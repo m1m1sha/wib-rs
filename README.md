@@ -1,89 +1,89 @@
-# wib
+# WinIPBroadcast-rs
 
-Windows IPv4 UDP 广播转发器，基于 [WinIPBroadcast 1.6](https://github.com/dechamps/WinIPBroadcast/tree/winipbroadcast-1.6) 的 Rust 重写。将本机发往 `255.255.255.255` 的广播重发到其他符合条件的直连网卡，适用于多网卡环境下的局域网设备发现。
+[![最新 Release](https://img.shields.io/github/v/release/m1m1sha/wib-rs?label=Release)](https://github.com/m1m1sha/wib-rs/releases/latest)
+[![最新 Tag](https://img.shields.io/github/v/tag/m1m1sha/wib-rs?label=Tag)](https://github.com/m1m1sha/wib-rs/tags)
+[![CI](https://github.com/m1m1sha/wib-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/m1m1sha/wib-rs/actions/workflows/ci.yml)
+![平台：Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)
+[![许可证：GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](#许可证)
+
+**让本机发出的 UDP 广播到达其他直连网卡。** wib 是 [WinIPBroadcast 1.6](https://github.com/dechamps/WinIPBroadcast/tree/winipbroadcast-1.6) 的 Rust 实现，适用于同时连接 Wi-Fi、以太网或虚拟网卡时的局域网设备发现。支持命令行运行，也可以作为库嵌入其他软件。
 
 ## 快速上手
 
-在 **Windows x64 的管理员终端**运行：
+从 [GitHub Releases](https://github.com/m1m1sha/wib-rs/releases/latest) 下载 Windows x64 可执行文件及对应的 `.sha256`。在**管理员 PowerShell** 中运行（若保留下载文件名，请替换命令中的文件名）：
 
 ```powershell
-./wib.exe run
+.\wib.exe run
 ```
 
-如需从源码构建，先安装 Rust，然后运行 `cargo build --release --locked`。本项目没有第三方 crate 依赖；不提供 Windows 服务模式。也可从 [GitHub Releases](https://github.com/m1m1sha/wib-rs/releases) 下载 Windows x64 的 EXE、MSVC 静态库 `wib.lib`、`wib.dll`、导入库 `wib.dll.lib` 和头文件 `wib.h`；每个附件都有对应的 `.sha256` 文件，无需解压。
+从源码构建并运行：
+
+```powershell
+cargo build --release --locked
+.\target\release\wib.exe run
+```
+
+wib 只转发目的地址为 `255.255.255.255` 的完整 IPv4 UDP 广播，跳过回环和与原包源地址相同的直连地址。原包 TTL ≤ 1 时丢弃；转发包 TTL 设为 1，以防止环回。带 IP 选项、分片或长度不一致的报文也会丢弃。
 
 ## 嵌入其他软件
 
-Rust 宿主通过 Cargo 依赖本项目，使用 `wib::win32::Forwarder::start()`、`is_running()` 和 `stop()`。在 Windows x64 的 MSVC Rust 工具链下，使用 `cargo rustc --release --locked --lib --crate-type staticlib,cdylib` 单独构建原生库，输出在 `target/release/`。
+| 宿主           | 接入方式                                                                                 |
+| -------------- | ---------------------------------------------------------------------------------------- |
+| Rust           | 通过 git 依赖本项目，调用 `wib::win32::Forwarder::start()`、`is_running()` 和 `stop()`。 |
+| C/C++ 静态链接 | 使用 [wib.h](wib.h) 和 `wib.lib`，并链接 MSVC 所需的系统库。                             |
+| C/C++ 动态链接 | 定义 `WIB_USE_DLL`，使用 [wib.h](wib.h) 和导入库 `wib.dll.lib`；运行时加载 `wib.dll`。   |
 
-C/C++ 宿主使用 [wib.h](wib.h)。动态链接使用 `wib.dll` 和导入库 `wib.dll.lib`（定义 `WIB_USE_DLL`）；静态链接使用 `wib.lib`，并按构建输出的 `native-static-libs` 列表链接系统库。可用 `cargo rustc --release --locked --lib --crate-type staticlib -- --print native-static-libs` 查看列表。
+C ABI 提供 `wib_abi_version`、`wib_start`、`wib_is_running` 和 `wib_stop`。启动和停止返回 `0` 或 Windows 错误码；重复启动返回 `183`。**卸载 DLL 前先调用 `wib_stop`**，它会等待后台线程退出，可重复调用。请在普通调用线程中启停，而非在 `DllMain` 中操作。
 
-C ABI 提供 `wib_abi_version`、`wib_start`、`wib_is_running`、`wib_stop`。启动成功后由后台线程转发，仍需管理员权限。同一份库映像只允许一个后台实例，重复启动返回 183。嵌入模式不注册系统路由回调，而是按包查询路由，以便安全卸载 DLL；CLI 仍使用路由变更通知。停止会等待线程退出，可重复调用；释放 DLL 前必须调用停止，不要从 `DllMain` 调用这些接口。启动、停止返回 0 或 Windows 错误码；状态查询返回 0 或 1。
+<details>
+<summary>从源码构建 MSVC 原生库</summary>
 
-## 转发行为
+```powershell
+cargo rustc --release --locked --lib --crate-type staticlib,cdylib
+```
 
-- 跳过回环和与原包源地址相同的直连地址；转发包 TTL 设为 1，以避免环回。
-- 复用发送套接字和路由快照。收到 IPv4 路由变更通知后重新读取路由表；通知注册失败时退回逐包查询。
-- 只转发长度一致、无 IP 选项、无分片的 IPv4 UDP 报文；原包 TTL ≤ 1 时不转发。
+产物位于 `target/release/`。静态链接所需的系统库可用以下命令查询：
 
-## 实现与可靠性
+```powershell
+cargo rustc --release --locked --lib --crate-type staticlib -- --print native-static-libs
+```
 
-- [转发核心](src/core.rs)借用 UDP 数据，每包计算一次校验和基值，再按出接口源地址补齐；[Windows 适配层](src/win32.rs)使用阻塞式 Winsock 收发和分段发送。
-- 路由变更通知是异步的；查询失败时继续使用已有快照，并在退避 1 秒后由下一次符合条件的收包触发重试。注销通知失败时保留回调上下文，不提前释放。
-- 超出接收缓冲区的报文只丢当前包；建链失败、暂不可写和发送失败分别计数并限频记录。提交成功不等于对端收包。
+CLI 使用路由变更通知刷新快照，注册失败时退回逐包查询。嵌入模式采用逐包查询，以便宿主安全卸载 DLL。下列压测针对 **CLI**。
 
-## 压测结果
+</details>
 
-### 同负载：每版各 5 秒
+## 10 分钟实机对照
 
-同一台 Windows 主机在专用测试 WLAN 上串行测试。由 vEthernet 发送带序号的 64 B UDP 广播载荷，在本机 WLAN 抓取 TTL=1 的出站包；工作集在每轮发包结束后采样。
+在同一台 Windows 主机的专用测试 WLAN 上，wib 与原 C 版**串行运行，每版每轮 600 秒**。发送端从 vEthernet 发出 64 B UDP 广播，目标负载为 **6,000 包/秒**。以下是两轮独立实验。
 
-**3,000 包/秒**
+### 持续负载：进程资源
 
-| 版本                |   发送 | 出站抓到 | 缺号 | 重复 | 进程 CPU 时间 |   工作集 |
-| ------------------- | -----: | -------: | ---: | ---: | ------------: | -------: |
-| wib（Rust）         | 15,000 |   15,000 |    0 |    0 |      0.516 秒 | 5.87 MiB |
-| WinIPBroadcast（C） | 15,000 |   15,000 |    0 |    0 |      2.922 秒 | 7.30 MiB |
+| 版本                | 成功发送（包） | 发送端错误 | 进程 CPU 时间 | 结束时工作集 |
+| ------------------- | -------------: | ---------: | ------------: | -----------: |
+| **wib（Rust）**     |      3,600,000 |          0 | **352.55 秒** | **5.88 MiB** |
+| WinIPBroadcast（C） |      3,600,000 |          0 |     592.56 秒 |     7.26 MiB |
 
-**6,000 包/秒**
+在相同输入量下，wib 的进程 CPU 时间约少 **40.5%**，结束时工作集少 **1.38 MiB**。本轮全量抓包时，两版的抓包驱动均报告大量丢包，因此这组数据用于比较资源占用，**不用于计算实际转发率或每个成功转发包的成本**。
 
-| 版本                |   发送 | 出站抓到 | 缺号 | 重复 | 进程 CPU 时间 |   工作集 |
-| ------------------- | -----: | -------: | ---: | ---: | ------------: | -------: |
-| wib（Rust）         | 30,000 |   30,000 |    0 |    0 |      0.828 秒 | 5.91 MiB |
-| WinIPBroadcast（C） | 30,000 |   30,000 |    0 |    0 |      4.844 秒 | 7.29 MiB |
+### 主动断线重连：转发是否恢复
 
-在 6,000 包/秒的同负载短测中，两版均无缺号、无重复；wib 的进程 CPU 时间约少 **83%**。
+第 300 秒主动断开 WLAN，约 5 秒后请求重连原配置。转发进程全程保持运行。在主负载之外，发送端每约 100 ms 向独立端口发送一个带序号的探针；本机 WLAN 只抓取 TTL=1 的出站探针。
 
-### 无缺号速率：20 秒档与 5 秒短测
+| 版本                | 主负载成功发送（包） | 发送端错误 | 探针重复数 | 确认重连后首次观察到新探针 |
+| ------------------- | -------------------: | ---------: | ---------: | -------------------------: |
+| **wib（Rust）**     |            3,599,985 |          0 |          0 |               **约 62 ms** |
+| WinIPBroadcast（C） |            3,599,996 |          0 |          0 |                  约 720 ms |
 
-| 版本                    | 持续时间 |    实际输入速率 |    发送 | 出站抓到 | 缺号 |
-| ----------------------- | -------: | --------------: | ------: | -------: | ---: |
-| wib（Rust）             |    20 秒 | 约 17,522 包/秒 | 350,447 |  350,447 |    0 |
-| WinIPBroadcast（C）     |    20 秒 |     5,875 包/秒 | 117,500 |  117,500 |    0 |
-| wib（Rust，另一次短测） |     5 秒 | 约 23,770 包/秒 | 118,848 |  118,848 |    0 |
+| 阶段               | 版本    | 探针已发 | WLAN 出站抓到 |   观察率 |
+| ------------------ | ------- | -------: | ------------: | -------: |
+| 断开前             | **wib** |    2,976 |         2,976 | **100%** |
+| 断开前             | C 版    |    2,986 |         1,023 |    34.3% |
+| 断开请求至确认重连 | **wib** |       57 |             6 |    10.5% |
+| 断开请求至确认重连 | C 版    |       57 |             1 |     1.8% |
+| 确认重连后         | **wib** |    2,872 |         2,872 | **100%** |
+| 确认重连后         | C 版    |    2,927 |         1,021 |    34.9% |
 
-表中是已验证到的速率，不是绝对上限。更高档位出现出站缺号，且 wib 最高档的实际输入低于发包器设定值；不能仅凭本机抓包定位缺号发生在哪一层。
-
-### 5 分钟测试与内存基准
-
-网卡压力测试每轮约 5 分钟，实际输入约 614–706 包/秒，各轮负载不完全相同。每包 CPU 时间按接口广播计数估算，计数可能包含背景流量，且该指标不是单包延迟。
-
-| 版本或模式                |        每包 CPU 时间 |    最终工作集 |
-| ------------------------- | -------------------: | ------------: |
-| WinIPBroadcast（C）       |             479.4 µs |      7.30 MiB |
-| wib（逐包刷新路由表）     |             378.6 µs |      5.29 MiB |
-| wib（路由变更通知，三轮） | 170.0、55.4、58.0 µs | 5.87–5.91 MiB |
-
-内存基准使用真实 Windows 路由表，以内存计数器代替发包端，不经过 Winsock 收发或网卡。
-
-| 路由刷新模式     |            48 B 载荷 |       1,472 B 载荷 |
-| ---------------- | -------------------: | -----------------: |
-| 逐包刷新         |     约 1 万输入包/秒 |   约 1 万输入包/秒 |
-| 变更通知（当前） | 约 6,186 万输入包/秒 | 约 626 万输入包/秒 |
-
-### 待验证
-
-独立设备实际收包率、端到端延迟和网卡断开重连后的恢复时间尚未验证。低 TTL 提前过滤未测到收益；仅在路由快照变化时清理套接字池的方案在多目标微基准里有收益，但尚未做实机对照。
+**两版均在原进程内恢复了转发。** wib 在断开前、重连后的探针均无缺号；C 版重连后的观察率与断开前接近，其探针缺号在断开前就已出现。过渡阶段从发出断开请求开始，包含连接状态切换的时间。
 
 ## 许可证
 
