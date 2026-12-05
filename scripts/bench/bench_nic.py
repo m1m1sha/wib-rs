@@ -1,17 +1,22 @@
 import socket, time, threading, subprocess, sys, os, json
 
-DUMPCAP = r"C:\Program Files\Wireshark\dumpcap.exe"
-TSHARK = r"C:\Program Files\Wireshark\tshark.exe"
-WLAN = r"\Device\NPF_{E48E8684-9B40-4F11-AFAA-797D0F809B33}"
+from pathlib import Path
 
-EXE = sys.argv[1]
+DUMPCAP = os.environ.get('WIB_DUMPCAP', 'dumpcap')
+TSHARK = os.environ.get('WIB_TSHARK', 'tshark')
+WLAN = os.environ['WIB_CAPTURE_INTERFACE']
+if not os.environ.get('WIB_ADAPTER'):
+    sys.exit('Set WIB_ADAPTER to the Windows name of the capture adapter')
+BIND_IP = os.environ.get('WIB_BIND_IP', '0.0.0.0')
+
+EXE = str(Path(sys.argv[1]).resolve(strict=True))
 PROC_NAME = sys.argv[2]
 TAG = sys.argv[3]
 DURATION = int(sys.argv[4])
 PORT = int(sys.argv[5])
 
 def nic_stats():
-    ps = ("$w = Get-NetAdapterStatistics -Name 'WLAN'; "
+    ps = ("$w = Get-NetAdapterStatistics -Name $env:WIB_ADAPTER; "
           "\"$($w.SentBroadcastPackets)|$($w.OutboundDiscardedPackets)\"")
     try:
         r = subprocess.run(['pwsh','-NoProfile','-Command',ps],
@@ -22,7 +27,7 @@ def nic_stats():
         return {'error': str(e)}
 
 def sample_proc():
-    ps = ("$p = Get-Process %s -ErrorAction SilentlyContinue; " % PROC_NAME +
+    ps = (f"$p = Get-Process -Id {proc.pid} -ErrorAction SilentlyContinue; "
           "if ($p) { \"$($p.CPU)|$($p.WorkingSet64)|$($p.HandleCount)|$($p.PrivateMemorySize64)\" } else { 'DEAD' }")
     try:
         r = subprocess.run(['pwsh','-NoProfile','-Command',ps],
@@ -59,7 +64,7 @@ stop = threading.Event()
 def sender():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    s.bind(('172.17.112.1', 0))
+    s.bind((BIND_IP, 0))
     payload = b'BENCHFINAL' + b'X' * 42
     while not stop.is_set():
         try:
@@ -122,8 +127,8 @@ res = {
     'sender_sent': sent,
     'sender_pps': round(sent/elapsed, 1),
     'nic_forwarded': fwd,
-    'nic_forward_rate_pct': round(fwd/sent*100, 3) if fwd is not None else None,
-    'nic_discarded': (end_nic['wlan_discard'] - base_nic['wlan_discard']) if 'error' not in end_nic else None,
+    'nic_forward_rate_pct': round(fwd/sent*100, 3) if fwd is not None and sent else None,
+    'nic_discarded': (end_nic['wlan_discard'] - base_nic['wlan_discard']) if fwd is not None else None,
     'dumpcap_pcap_packets': pcap_total,
     'dumpcap_ttl1': pcap_ttl1,
     'dumpcap_self_report': dcap,

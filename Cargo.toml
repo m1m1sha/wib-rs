@@ -1,12 +1,28 @@
-[package]
-name = "wib"
-version = "1.0.0"
+[workspace]
+members = ["crates/wib-core", "crates/wib-windows"]
+default-members = [".", "crates/wib-core", "crates/wib-windows"]
+resolver = "3"
+
+[workspace.package]
+version = "1.1.0"
 edition = "2024"
-description = "Windows IPv4 global-broadcast forwarder: console-only Rust rewrite of WinIPBroadcast 1.6 with zero-allocation hot path"
-authors = ["m1m1sha"]
+license = "GPL-3.0-or-later"
 repository = "https://github.com/m1m1sha/wib-rs"
 
+[package]
+name = "wib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows IPv4 UDP broadcast forwarder and host library"
+authors = ["m1m1sha"]
+
 [dependencies]
+wib-core = { path = "crates/wib-core", version = "1.1.0" }
+
+[target.'cfg(windows)'.dependencies]
+wib-windows = { path = "crates/wib-windows", version = "1.1.0" }
 
 [profile.release]
 opt-level = "s"

@@ -54,7 +54,7 @@ jobs:
             Write-Output '首个版本：构建发布产物'
             exit 0
           }
-          $paths = @('src', 'Cargo.toml', 'Cargo.lock', 'build.rs', '.github/wib.h', 'rust-toolchain', 'rust-toolchain.toml', '.cargo', '.github/workflows/release.yml')
+          $paths = @('src', 'crates', 'benches', 'tests', '.github/cliff.toml', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'include/wib.h', 'rust-toolchain', 'rust-toolchain.toml', '.cargo', '.github/workflows/release.yml')
           $changed = @(git diff --name-only --no-renames $previous HEAD -- @paths)
           if ($LASTEXITCODE -ne 0) { throw '无法比较发布版本的构建输入' }
           $build = $changed.Count -gt 0
@@ -71,15 +71,15 @@ jobs:
 
       - name: 运行测试
         if: steps.changes.outputs.build == 'true'
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
       - name: 发布构建
         if: steps.changes.outputs.build == 'true'
-        run: cargo build --release --locked --bin wib
+        run: cargo build -p wib --release --locked --bin wib
 
       - name: 构建 MSVC 静态库和 DLL
         if: steps.changes.outputs.build == 'true'
-        run: cargo rustc --release --locked --lib --crate-type staticlib,cdylib
+        run: cargo rustc -p wib --release --locked --lib --crate-type staticlib,cdylib
 
       - name: 生成版本变更记录
         if: steps.changes.outputs.build == 'true'
@@ -102,7 +102,7 @@ jobs:
             'wib.lib' = 'target/release/wib.lib'
             'wib.dll' = 'target/release/wib.dll'
             'wib.dll.lib' = 'target/release/wib.dll.lib'
-            'wib.h' = '.github/wib.h'
+            'wib.h' = 'include/wib.h'
           }
           foreach ($asset in $assets.GetEnumerator()) {
             $dst = Join-Path $dir $asset.Key

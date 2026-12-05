@@ -1,0 +1,4 @@
+[package]
+name = "wib-core"
+version.workspace = true
+edition.workspace = true

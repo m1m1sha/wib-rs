@@ -1,10 +1,13 @@
 import socket, time, threading, subprocess, sys, os, json
 
-EXE = sys.argv[1]
+from pathlib import Path
+
+EXE = Path(sys.argv[1]).resolve(strict=True)
+BIND_IP = os.environ.get("WIB_BIND_IP", "0.0.0.0")
 DURATION = int(sys.argv[2])          # 秒
 SENDERS = int(sys.argv[3])           # 并发发送线程
 SLEEP = float(sys.argv[4])           # 每包间隔
-PROC_NAME = sys.argv[5]              # 进程名（用于采样）
+PROC_NAME = sys.argv[5]              # 进程标签（兼容旧命令行）
 PROBE_PORT = int(sys.argv[6]) if len(sys.argv) > 6 else 9997
 
 stats = {'sent':0, 'errors':0}
@@ -15,7 +18,7 @@ def sender(idx):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        s.bind(('172.17.112.1', 0))
+        s.bind((BIND_IP, 0))
     except Exception as e:
         with lock: stats['errors'] += 1
         return
@@ -33,7 +36,7 @@ def sender(idx):
 def sample_proc():
     """用 PowerShell 采样进程 CPU/内存/句柄，返回列表"""
     ps = (
-        f"$p = Get-Process {PROC_NAME} -ErrorAction SilentlyContinue; "
+        f"$p = Get-Process -Id {proc.pid} -ErrorAction SilentlyContinue; "
         "if ($p) { \"$($p.CPU)|$($p.WorkingSet64)|$($p.HandleCount)|$($p.Threads.Count)|$($p.PrivateMemorySize64)\" } else { 'DEAD' }"
     )
     try:
@@ -43,7 +46,7 @@ def sample_proc():
         return f'ERR:{e}'
 
 # 启动被测进程
-proc = subprocess.Popen([EXE, 'run'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=os.path.dirname(EXE) or '.')
+proc = subprocess.Popen([EXE, 'run'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=EXE.parent)
 time.sleep(3.0)
 
 baseline = sample_proc()
@@ -89,7 +92,7 @@ def parse(v):
 
 b = parse(baseline); f = parse(final)
 result = {
-    'sent': stats['sent'], 'errors': stats['errors'], 'elapsed': round(elapsed,1),
+    'proc': PROC_NAME, 'sent': stats['sent'], 'errors': stats['errors'], 'elapsed': round(elapsed,1),
     'pps': round(stats['sent']/elapsed, 1) if elapsed > 0 else 0,
     'baseline': b, 'final': f,
     'samples': [dict({'t': s['t']}, **(parse(s['v']) or {})) for s in samples],

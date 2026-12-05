@@ -1,7 +1,7 @@
-//! 转发核心及 Windows 嵌入接口。
+//! Public Rust API and native host interface.
 
-pub mod core;
+pub use wib_core::{core, directed};
+#[cfg(windows)]
+pub use wib_windows as win32;
 #[cfg(windows)]
 pub mod ffi;
-#[cfg(windows)]
-pub mod win32;

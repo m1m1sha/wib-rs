@@ -1,7 +1,7 @@
 //! 核心转发路径的端到端测试：正常流程、边界条件、错误处理与校验和等价性。
 
 use std::net::Ipv4Addr;
-use wib::core::{
+use wib_core::core::{
     BROADCAST, Command, Error, IP_HEADER_SIZE, LOOPBACK, PROTO_UDP, Packet, PacketParts,
     PacketSink, Relay, Result, Route, RouteSource, UDP_CHECKSUM_POS, compute_udp_checksum,
     parse_command, parse_command_os,

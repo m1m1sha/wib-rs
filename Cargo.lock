@@ -4,4 +4,19 @@ version = 4
 
 [[package]]
 name = "wib"
-version = "1.0.0"
+version = "1.1.0"
+dependencies = [
+ "wib-core",
+ "wib-windows",
+]
+
+[[package]]
+name = "wib-core"
+version = "1.1.0"
+
+[[package]]
+name = "wib-windows"
+version = "1.1.0"
+dependencies = [
+ "wib-core",
+]

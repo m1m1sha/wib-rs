@@ -8,7 +8,7 @@
 //! 再按 little-endian 写回，两者相互抵消）。
 
 use std::net::Ipv4Addr;
-use wib::core::{UDP_CHECKSUM_POS, compute_udp_checksum};
+use wib_core::core::{UDP_CHECKSUM_POS, compute_udp_checksum};
 
 fn fill(n: usize, seed: u64) -> Vec<u8> {
     let mut s = seed;

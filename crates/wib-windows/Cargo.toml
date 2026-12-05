@@ -1,0 +1,7 @@
+[package]
+name = "wib-windows"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wib-core = { path = "../wib-core" }

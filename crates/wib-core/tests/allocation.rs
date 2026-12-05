@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use wib::core::{
+use wib_core::core::{
     BROADCAST, IP_HEADER_SIZE, PROTO_UDP, PacketParts, PacketSink, Relay, Result, Route,
     RouteSource, UDP_CHECKSUM_POS,
 };

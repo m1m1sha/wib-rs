@@ -3,8 +3,8 @@
 #![cfg(windows)]
 
 use std::cell::Cell;
-use wib::core::{ERROR_INSUFFICIENT_BUFFER, Error, RouteSource};
-use wib::win32::{ForwardTable, ForwardTableApi, TableError};
+use wib_core::core::{ERROR_INSUFFICIENT_BUFFER, Error, RouteSource};
+use wib_windows::{ForwardTable, ForwardTableApi, TableError};
 
 struct ScriptedApi {
     calls: Cell<usize>,
