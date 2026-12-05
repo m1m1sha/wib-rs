@@ -5,12 +5,14 @@ pub(super) fn write_targets<W: Write>(
     mut writer: W,
     targets: &[TargetInterface],
 ) -> io::Result<()> {
-    writeln!(writer, "{:<36}  online  name", "GUID")?;
+    const STATUS_HEADER: &str = "online";
+    let width = STATUS_HEADER.len();
+    writeln!(writer, "{:<36}  {STATUS_HEADER}  name", "GUID")?;
     // list_targets 已按在线状态排序；保留原顺序，避免重复排序。
     for target in targets {
         let name = target.name.replace(char::is_control, " ");
-        let offline = if !target.offline { 'y' } else { 'n' };
-        writeln!(writer, "{:<36}  {offline:<7}  {name}", target.uuid)?;
+        let online = if target.offline { 'n' } else { 'y' };
+        writeln!(writer, "{:<36}  {online:<width$}  {name}", target.uuid)?;
     }
     Ok(())
 }
@@ -41,9 +43,9 @@ mod tests {
         let text = render(&[target(&long, false), target("LAN", true)]);
         let mut lines = text.lines();
         let header = lines.next().unwrap();
-        let status = header.find("offline").unwrap();
+        let status = header.find("online").unwrap();
         let name = header.find("name").unwrap();
-        for (flag, alias) in [("n", long.as_str()), ("y", "LAN")] {
+        for (flag, alias) in [("y", long.as_str()), ("n", "LAN")] {
             let row = lines.next().unwrap();
             assert_eq!(row[..status].trim_end(), GUID);
             assert_eq!(row[status..name].trim_end(), flag);
@@ -61,6 +63,6 @@ mod tests {
 
     #[test]
     fn empty_table_only_prints_header() {
-        assert_eq!(render(&[]), format!("{:<36}  offline  name\n", "GUID"));
+        assert_eq!(render(&[]), format!("{:<36}  online  name\n", "GUID"));
     }
 }
